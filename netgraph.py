@@ -2901,14 +2901,16 @@ def poll_reap() -> None:
 # Vista web: server
 # --------------------------------------------------------------------------- #
 class WebServer:
-    def __init__(self, root: Node, path: str, port: int):
+    def __init__(self, root: Node, path: str, port: int, bind: str = "127.0.0.1"):
         self.root, self.path = root, path
+        self.bind = bind
+        self.loopback_only = bind in ("127.0.0.1", "::1", "localhost")
         self.token = secrets.token_urlsafe(18)
         handler = self._handler()
         last: OSError | None = None
         for p in [port, *range(port + 1, port + 20), 0]:
             try:
-                self.httpd = ThreadingHTTPServer(("127.0.0.1", p), handler)
+                self.httpd = ThreadingHTTPServer((bind, p), handler)
                 break
             except OSError as e:
                 last = e
@@ -3004,11 +3006,24 @@ class WebServer:
             def _guard(self, need_token: bool = True) -> bool:
                 # Solo connessioni dalla macchina stessa. Il server ascolta comunque solo su
                 # 127.0.0.1, questo è un secondo controllo nel caso il bind venga cambiato.
-                if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                # (con --docker, cioè bind non loopback, il client appare con l'IP del
+                # gateway del bridge: il controllo è delegato alla pubblicazione della porta.)
+                if srv.loopback_only and self.client_address[0] not in (
+                        "127.0.0.1", "::1", "::ffff:127.0.0.1"):
                     self._send(403, {"error": "solo connessioni locali"})
                     return False
                 # Host fisso: blocca il DNS rebinding. Token: blocca altre pagine/utenti.
-                if self.headers.get("Host", "") not in srv.hosts:
+                host = self.headers.get("Host", "")
+                if not srv.loopback_only:       # porta pubblicata da Docker: può differire da quella interna
+                    host = re.sub(r":\d+$", "", host).strip("[]")
+                    ok = host == "localhost"
+                    if not ok:
+                        with contextlib.suppress(ValueError):   # solo IP letterali, mai altri nomi DNS
+                            ipaddress.ip_address(host)
+                            ok = True
+                else:
+                    ok = host in srv.hosts
+                if not ok:
                     self._send(403, {"error": "host non ammesso"})
                     return False
                 if need_token and not secrets.compare_digest(
@@ -3225,6 +3240,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-color", action="store_true", help="disattiva i colori ANSI")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT,
                     help=f"vista web: porta (default {DEFAULT_PORT}, se occupata usa la successiva)")
+    ap.add_argument("--docker", action="store_true",
+                    help="vista web in un container: ascolta su 0.0.0.0 e stampa i link da aprire dal "
+                         "browser dell'host; pubblica la porta solo su loopback "
+                         "(-p 127.0.0.1:8765:8765)")
     ap.add_argument("--no-browser", action="store_true",
                     help="vista web: non apre il browser, stampa solo l'URL")
     ap.add_argument("--no-terminal", action="store_true",
@@ -3261,11 +3280,28 @@ def main(argv: list[str] | None = None) -> None:
         if not args.no_terminal and pty is not None:
             PTY = PtySession()
         try:
-            srv = WebServer(root, path, args.port)
+            srv = WebServer(root, path, args.port, "0.0.0.0" if args.docker else "127.0.0.1")
         except OSError as e:
             sys.exit(f"impossibile avviare il server: {e}")
         lock.update(mode="web", url=srv.url)
-        print(c("vista web: ", "1;32") + srv.url, flush=True)
+        if args.docker:
+            import socket
+            ips: list[str] = []
+            with contextlib.suppress(OSError):
+                ips = [i for i in socket.gethostbyname_ex(socket.gethostname())[2]
+                       if not i.startswith("127.")]
+            if not ips:             # hostname non risolvibile: chiedo al kernel l'IP in uscita
+                with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+                    sk.connect(("192.0.2.1", 9))        # nessun pacchetto inviato
+                    ips = [sk.getsockname()[0]]
+            print(c("vista web: ", "1;32") + srv.url
+                  + c("   (con la porta pubblicata solo su loopback: -p 127.0.0.1:<porta>:<porta>)", "2"),
+                  flush=True)
+            for ip in ips:
+                print(c("oppure:   ", "1;32") + f"http://{ip}:{srv.port}/?k={srv.token}"
+                      + c("   (solo host Linux nativo, senza pubblicare porte)", "2"), flush=True)
+        else:
+            print(c("vista web: ", "1;32") + srv.url, flush=True)
         print(c("Ctrl-C per terminare", "2"), flush=True)
         if not args.no_browser:
             threading.Timer(0.3, webbrowser.open, (srv.url,)).start()
