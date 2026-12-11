@@ -4,12 +4,19 @@ netgraph.py — inventario dell'infrastruttura aziendale come grafo gerarchico,
 gestito da una shell in stile filesystem e salvato in XML.
 
 Uso:
-  netgraph.py --file grafo.xml                 shell interattiva
+  netgraph.py --file grafo.xml                 vista web + shell di consultazione
+  netgraph.py --file grafo.xml --port 9000 --no-browser
   netgraph.py --file grafo.xml --summary       dashboard + grafo completo
   netgraph.py --file grafo.xml --summary --depth 3 --no-color | less -R
 
-Nella shell i nodi si comportano come directory: `cd` seleziona un nodo,
-`mk` crea un figlio del nodo selezionato. `help` mostra i comandi.
+All'avvio parte un server locale su 127.0.0.1 protetto da token (l'URL completo
+viene stampato nel terminale). La pagina mostra il grafo interattivo, i dettagli
+dei nodi, la dashboard e un terminale integrato: è l'UNICO punto da cui si
+modifica il grafo (mk, edit, rename, mv, rm).
+
+La shell nel terminale è di sola lettura: i nodi si comportano come directory
+(`cd`, `ls`, `tree`, `show`, `find`, `summary`…) e riflette in tempo reale le
+modifiche fatte dal browser. `help` mostra i comandi, `web` riapre la pagina.
 
 Requisiti: Python >= 3.9, solo libreria standard.
 """
@@ -17,18 +24,27 @@ from __future__ import annotations
 
 import argparse
 import cmd
+import contextlib
 import datetime as dt
+import io
 import ipaddress
+import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import sys
+import threading
+import time
 import uuid
+import webbrowser
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Iterator
+from urllib.parse import parse_qs, urlparse
 
 try:
     import readline
@@ -37,16 +53,27 @@ except ImportError:  # es. Windows senza pyreadline3
 
 FORMAT_VERSION = "1"
 HISTORY_FILE = os.path.expanduser("~/.netgraph_history")
+DEFAULT_PORT = 8765
 
 # --------------------------------------------------------------------------- #
 # Colori / misure testo
 # --------------------------------------------------------------------------- #
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 USE_COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+_tls = threading.local()      # override per thread (richieste web: colori sempre, larghezza)
+
+
+def color_on() -> bool:
+    v = getattr(_tls, "color", None)
+    return USE_COLOR if v is None else v
+
+
+def term_cols() -> int:
+    return getattr(_tls, "cols", None) or shutil.get_terminal_size((120, 40)).columns
 
 
 def c(text: str, code: str) -> str:
-    return f"\x1b[{code}m{text}\x1b[0m" if USE_COLOR and code else text
+    return f"\x1b[{code}m{text}\x1b[0m" if color_on() and code else text
 
 
 def vlen(s: str) -> int:
@@ -291,6 +318,47 @@ class Node:
 
     def descendants_count(self) -> int:
         return sum(1 for _ in self.walk()) - 1
+
+
+# --------------------------------------------------------------------------- #
+# Concorrenza: shell da terminale e richieste web condividono lo stesso grafo
+# --------------------------------------------------------------------------- #
+class Busy(Exception):
+    pass
+
+
+class Hub:
+    """Serializza l'accesso al grafo e notifica le modifiche alla pagina web."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner: int | None = None
+        self.cond = threading.Condition()
+        self.version = secrets.randbelow(1 << 30)
+
+    @contextlib.contextmanager
+    def hold(self, timeout: float = -1):
+        if not self._lock.acquire(timeout=timeout):
+            raise Busy
+        self._owner = threading.get_ident()
+        try:
+            yield
+        finally:
+            self._owner = None
+            self._lock.release()
+
+    def bump(self) -> None:
+        with self.cond:
+            self.version += 1
+            self.cond.notify_all()
+
+    def wait(self, seen: str, timeout: float) -> int:
+        with self.cond:
+            self.cond.wait_for(lambda: str(self.version) != seen, timeout)
+            return self.version
+
+
+HUB = Hub()
 
 
 # --------------------------------------------------------------------------- #
@@ -541,7 +609,7 @@ def grid(items: list[tuple[str, list[str]]], total_width: int, bw: int = 40) -> 
 
 
 def summary(root: Node, path: str, depth: int | None = None) -> list[str]:
-    width = shutil.get_terminal_size((120, 40)).columns
+    width = term_cols()
     st = analyze(root)
     out = [c(f" {root.name} ", "1;7") + c(
         f"  {os.path.basename(path)} · {len(st['nodes'])} nodi · "
@@ -562,33 +630,6 @@ def summary(root: Node, path: str, depth: int | None = None) -> list[str]:
 # --------------------------------------------------------------------------- #
 class ShellError(Exception):
     pass
-
-
-class Abort(Exception):
-    pass
-
-
-def ask(prompt: str, default: str = "") -> str:
-    suffix = f" [{default}]" if default else ""
-    try:
-        v = input(f"  {prompt}{suffix}: ")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        raise Abort from None
-    return v if v.strip() else default
-
-
-def prompt_field(f: Field, current: str = "") -> str:
-    hint = f" ({'/'.join(f.choices)})" if f.choices else ""
-    mark = "*" if f.required else " "
-    while True:
-        raw = ask(f"{mark} {f.label}{hint}", current)
-        if raw.strip() == "-":
-            raw = ""
-        try:
-            return f.check(raw)
-        except ValueError as e:
-            print("    " + c(str(e), "31"))
 
 
 def resolve_type(tok: str) -> tuple[str, dict[str, str]]:
@@ -629,14 +670,28 @@ def split_args(tokens: list[str]) -> tuple[list[str], dict[str, str]]:
     return pos, kv
 
 
+WRITE_CMDS = {"mk", "add", "mkdir", "touch", "edit", "rename", "mv", "rm", "save"}
+
+
 class Shell(cmd.Cmd):
-    def __init__(self, root: Node, path: str):
-        super().__init__()
+    """Shell sul grafo. web=True: terminale della pagina (può modificare, scrive su `stdout`).
+    web=False: shell nel terminale, di sola lettura."""
+
+    def __init__(self, root: Node, path: str, web: bool = False,
+                 stdout: io.TextIOBase | None = None, start_path: str | None = None):
+        super().__init__(stdout=stdout)
         self.root, self.path, self.cwd = root, path, root
-        self.interactive = sys.stdin.isatty()
+        self.web = web
+        self.start_path = start_path
+        self.interactive = not web and sys.stdin.isatty()
         new = "nuovo file" if not os.path.exists(path) else f"{root.descendants_count()} nodi"
-        self.intro = (c(f"netgraph — {path} ({new})", "1")
-                      + c("\n'help' per i comandi, 'types' per i tipi di nodo, Tab completa i percorsi.", "2"))
+        self.intro = (c(f"netgraph — {path} ({new}) — sola lettura", "1")
+                      + c("\nLe modifiche si fanno dal terminale nella pagina web. "
+                          "'help' per i comandi, Tab completa i percorsi, 'web' riapre la pagina.",
+                          "2"))
+
+    def out(self, *parts: object) -> None:
+        print(*parts, file=self.stdout)
 
     # --- infrastruttura cmd ------------------------------------------------
     @property
@@ -664,18 +719,32 @@ class Shell(cmd.Cmd):
 
     def onecmd(self, line: str) -> bool:
         try:
-            return super().onecmd(line)
-        except Abort:
-            print(c("annullato", "33"))
+            with HUB.hold(timeout=5 if self.web else -1):
+                if self.start_path is not None:
+                    try:
+                        self.cwd = self.resolve(self.start_path)
+                    except ShellError:
+                        self.cwd = self.root
+                    self.start_path = None
+                if self.cwd.root() is not self.root:   # eliminato dal browser
+                    self.cwd = self.root
+                cmd_name = self.parseline(line)[0]
+                if not self.web and cmd_name in WRITE_CMDS:
+                    url = f": {SERVER.url}" if SERVER else ""
+                    raise ShellError(f"'{cmd_name}' non disponibile: il terminale è di sola "
+                                     f"lettura, le modifiche si fanno dalla pagina web{url}")
+                return super().onecmd(line)
+        except Busy:
+            self.out(c("il grafo è occupato, riprova", "33"))
         except (ShellError, ValueError) as e:
-            print(c(f"errore: {e}", "31"))
+            self.out(c(f"errore: {e}", "31"))
         return False
 
     def emptyline(self) -> bool:
         return False
 
     def default(self, line: str) -> None:
-        print(c(f"comando sconosciuto: {line.split()[0]} — 'help' per l'elenco", "31"))
+        self.out(c(f"comando sconosciuto: {line.split()[0]} — 'help' per l'elenco", "31"))
 
     # --- helper -------------------------------------------------------------
     def resolve(self, p: str | None) -> Node:
@@ -696,43 +765,26 @@ class Shell(cmd.Cmd):
 
     def commit(self) -> None:
         save(self.root, self.path)
+        HUB.bump()
 
-    def fill(self, t: NodeType, kv: dict[str, str], current: dict[str, str] | None,
-             prompt_optional: bool) -> dict[str, str]:
+    def fill(self, t: NodeType, kv: dict[str, str],
+             current: dict[str, str] | None) -> dict[str, str]:
         known = {f.key for f in t.fields}
         if unknown := set(kv) - known:
             raise ShellError(f"campi non previsti per '{t.key}': {', '.join(sorted(unknown))}"
                              f" (validi: {', '.join(f.key for f in t.fields)})")
         attrs = dict(current or {})
-        to_prompt = []
         for f in t.fields:
             if f.key in kv:
                 try:
                     attrs[f.key] = f.check(kv[f.key])
                 except ValueError as e:
                     raise ShellError(str(e)) from None
-            elif prompt_optional or (f.required and not attrs.get(f.key)):
-                to_prompt.append(f)
-        if to_prompt:
-            print(c(f"  {t.label} — * obbligatorio, Invio = "
-                    f"{'mantieni' if current else 'salta'}, '-' = svuota", "2"))
-            for f in to_prompt:
-                attrs[f.key] = prompt_field(f, attrs.get(f.key, ""))
+        missing = [f.key for f in t.fields if f.required and not attrs.get(f.key)]
+        if missing:
+            raise ShellError(f"campi obbligatori mancanti: {', '.join(missing)} "
+                             f"(es. {missing[0]}=…)")
         return {k: v for k, v in attrs.items() if v}
-
-    def choose_type(self) -> tuple[str, dict[str, str]]:
-        keys = list(TYPES)
-        print("  Tipo del nodo:")
-        for i, k in enumerate(keys, 1):
-            print(f"   {i}) {TYPES[k].icon} {k:<11}{c(TYPES[k].label, '2')}")
-        while True:
-            raw = ask("Tipo (numero o nome)")
-            if raw.isdigit() and 1 <= int(raw) <= len(keys):
-                return keys[int(raw) - 1], {}
-            try:
-                return resolve_type(raw)
-            except ShellError as e:
-                print("    " + c(str(e), "31"))
 
     # --- comandi: navigazione -----------------------------------------------
     def do_ls(self, line: str) -> None:
@@ -742,17 +794,17 @@ class Shell(cmd.Cmd):
         pos = [p for p in pos if p != "-l"]
         node = self.resolve(pos[0] if pos else None)
         if not node.children:
-            print(c("(nessun figlio)", "2"))
+            self.out(c("(nessun figlio)", "2"))
             return
         for ch in node.children:
             n = ch.descendants_count()
             extra = c(f"  [{n}]", "2") if n else ""
             if long:
                 e = edge_label(node.type, ch.type) or "-"
-                print(f"{c(ch.id, '2')} {c(f'{e:<10}', '2;3')} {label(ch)}{extra}"
-                      f"  {c(ch.created, '2')}")
+                self.out(f"{c(ch.id, '2')} {c(f'{e:<10}', '2;3')} {label(ch)}{extra}"
+                         f"  {c(ch.created, '2')}")
             else:
-                print(label(ch) + extra)
+                self.out(label(ch) + extra)
 
     def do_cd(self, line: str) -> None:
         """cd [percorso] — seleziona un nodo (senza argomenti: radice). Supporta .. e /."""
@@ -761,38 +813,38 @@ class Shell(cmd.Cmd):
 
     def do_pwd(self, line: str) -> None:
         """pwd — percorso del nodo selezionato."""
-        print(self.cwd.path)
+        self.out(self.cwd.path)
 
     # --- comandi: creazione / modifica --------------------------------------
     def do_mk(self, line: str) -> None:
-        """mk [-q] <nome> [tipo] [campo=valore ...] — crea un figlio del nodo selezionato.
-        Senza tipo viene chiesto. Tipi: gruppo dipendente host server software rete ip dominio
-        (scorciatoie: router, switch, ap). I campi non passati vengono chiesti;
-        con -q si chiedono solo gli obbligatori mancanti.
-        Es.: mk m.rossi dipendente     mk SW-CORE-01 switch modello=C9300
-             mk 10.0.10.14/24 ip -q    mk web01 server servizio=nginx porta=443"""
-        tokens = shlex.split(line)
-        quick = "-q" in tokens
-        pos, kv = split_args([t for t in tokens if t != "-q"])
-        if not pos:
-            raise ShellError("uso: mk [-q] <nome> [tipo] [campo=valore ...]")
-        type_key, preset = resolve_type(pos[1]) if len(pos) > 1 else self.choose_type()
+        """mk <nome> <tipo> [campo=valore ...] — crea un figlio del nodo selezionato.
+        Tipi: gruppo dipendente host server software rete ip dominio
+        (scorciatoie: router, switch, ap). 'types' elenca i campi di ogni tipo.
+        Es.: mk m.rossi dipendente nome=Mario cognome=Rossi
+             mk SW-CORE-01 switch modello=C9300
+             mk 10.0.10.14/24 ip assegnazione=statico
+             mk web01 server servizio=nginx porta=443"""
+        pos, kv = split_args(shlex.split(line))
+        if len(pos) < 2:
+            raise ShellError(f"uso: mk <nome> <tipo> [campo=valore …] — "
+                             f"tipi: {', '.join(TYPES)}, {', '.join(NETWORK_KINDS)}")
+        type_key, preset = resolve_type(pos[1])
         for k, v in preset.items():
             kv.setdefault(k, v)
         t = TYPES[type_key]
         name = normalize_name(type_key, pos[0], kv)
-        if self.cwd.child(name):
-            raise ShellError(f"esiste già '{name}' in {self.cwd.path}")
-        attrs = self.fill(t, kv, None, prompt_optional=not quick)
-        node = self.cwd.add(Node(name, type_key, attrs))
+        parent = self.cwd
+        if parent.child(name):
+            raise ShellError(f"esiste già '{name}' in {parent.path}")
+        attrs = self.fill(t, kv, None)
+        node = parent.add(Node(name, type_key, attrs))
         self.commit()
-        print(c("✓ creato ", "32") + label(node) + c(f"  in {self.cwd.path}", "2"))
+        self.out(c("✓ creato ", "32") + label(node) + c(f"  in {parent.path}", "2"))
 
     do_add = do_mkdir = do_touch = do_mk
 
     def do_edit(self, line: str) -> None:
-        """edit [percorso] [campo=valore ...] — modifica i campi di un nodo.
-        Senza campo=valore richiede tutti i campi (Invio mantiene, '-' svuota)."""
+        """edit [percorso] campo=valore ... — modifica i campi di un nodo ('campo=' lo svuota)."""
         pos, kv = split_args(shlex.split(line))
         node = self.resolve(pos[0] if pos else None)
         if node.type == "root":
@@ -800,9 +852,12 @@ class Shell(cmd.Cmd):
         t = TYPES.get(node.type)
         if not t:
             raise ShellError(f"tipo '{node.type}' non gestito")
-        node.attrs = self.fill(t, kv, node.attrs, prompt_optional=not kv)
+        if not kv:
+            raise ShellError(f"uso: edit [percorso] campo=valore … — campi di '{t.key}': "
+                             f"{', '.join(f.key for f in t.fields)}")
+        node.attrs = self.fill(t, kv, node.attrs)
         self.commit()
-        print(c("✓ aggiornato ", "32") + label(node))
+        self.out(c("✓ aggiornato ", "32") + label(node))
 
     def do_rename(self, line: str) -> None:
         """rename <percorso> <nuovo_nome> — rinomina un nodo (anche la radice: rename / Nome)."""
@@ -821,7 +876,7 @@ class Shell(cmd.Cmd):
             if "prefisso" in kv:
                 node.attrs["prefisso"] = TYPES["ip"].fields[0].check(kv["prefisso"])
         self.commit()
-        print(c("✓ rinominato ", "32") + node.path)
+        self.out(c("✓ rinominato ", "32") + node.path)
 
     def do_mv(self, line: str) -> None:
         """mv <percorso> <nuovo_padre> — sposta un nodo (con tutto il sottoalbero)."""
@@ -838,12 +893,12 @@ class Shell(cmd.Cmd):
         src.detach()
         dst.add(src)
         self.commit()
-        print(c("✓ spostato ", "32") + src.path)
+        self.out(c("✓ spostato ", "32") + src.path)
 
     def do_rm(self, line: str) -> None:
-        """rm [-r] [-f] <percorso> — elimina un nodo; -r per nodi con figli, -f senza conferma."""
+        """rm [-r] <percorso> — elimina un nodo; -r per nodi con figli (la pagina chiede conferma)."""
         tokens = shlex.split(line)
-        rec, force = "-r" in tokens or "-rf" in tokens, "-f" in tokens or "-rf" in tokens
+        rec = "-r" in tokens or "-rf" in tokens
         pos = [t for t in tokens if t not in ("-r", "-f", "-rf")]
         if len(pos) != 1:
             raise ShellError("uso: rm [-r] [-f] <percorso>")
@@ -853,36 +908,33 @@ class Shell(cmd.Cmd):
         n = node.descendants_count()
         if n and not rec:
             raise ShellError(f"'{node.name}' ha {n} discendenti: usa rm -r")
-        if not force and self.interactive:
-            if ask(f"Eliminare {node.path} ({n + 1} nodi)? s/N").strip().lower() not in ("s", "si", "sì", "y"):
-                raise Abort
         if self.cwd is node or node in self.cwd.ancestors():
             self.cwd = node.parent  # type: ignore[assignment]
         node.detach()
         self.commit()
-        print(c(f"✓ eliminati {n + 1} nodi", "32"))
+        self.out(c(f"✓ eliminati {n + 1} nodi", "32"))
 
     # --- comandi: visualizzazione -------------------------------------------
     def do_show(self, line: str) -> None:
         """show [percorso] — tutti i dettagli del nodo, inclusi i dati anagrafici riservati."""
         pos = shlex.split(line)
         node = self.resolve(pos[0] if pos else None)
-        print(label(node))
+        self.out(label(node))
         meta = [("percorso", node.path), ("id", node.id), ("tipo", node.type),
                 ("creato", node.created), ("discendenti", str(node.descendants_count()))]
         for k, v in meta:
-            print(f"  {c(f'{k:<24}', '2')}{v}")
+            self.out(f"  {c(f'{k:<24}', '2')}{v}")
         t = TYPES.get(node.type)
         fields = list(t.fields) if t else []
         if fields:
-            print(c("  " + "─" * 40, "2"))
+            self.out(c("  " + "─" * 40, "2"))
         for f in fields:
             v = node.attrs.get(f.key, "")
             tag = c(" (riservato)", "2;33") if f.private else ""
-            print(f"  {f.label:<24}{v or c('—', '2')}{tag if v else ''}")
+            self.out(f"  {f.label:<24}{v or c('—', '2')}{tag if v else ''}")
         for k, v in node.attrs.items():
             if k not in {f.key for f in fields}:
-                print(f"  {k:<24}{v} " + c("(campo non da schema)", "2"))
+                self.out(f"  {k:<24}{v} " + c("(campo non da schema)", "2"))
 
     do_cat = do_info = do_show
 
@@ -898,7 +950,7 @@ class Shell(cmd.Cmd):
                 raise ShellError("uso: tree [percorso] [-d N]") from None
             del tokens[i:i + 2]
         node = self.resolve(tokens[0] if tokens else None)
-        print("\n".join(render_tree(node, depth)))
+        self.out("\n".join(render_tree(node, depth)))
 
     def do_ego(self, line: str) -> None:
         """ego [percorso] [-d N] — ego-graph: padre, nodo, figli fino a N livelli (default 2)
@@ -909,7 +961,7 @@ class Shell(cmd.Cmd):
             i = tokens.index("-d")
             depth = int(tokens[i + 1])
             del tokens[i:i + 2]
-        print("\n".join(render_ego(self.resolve(tokens[0] if tokens else None), depth)))
+        self.out("\n".join(render_ego(self.resolve(tokens[0] if tokens else None), depth)))
 
     def do_find(self, line: str) -> None:
         """find <testo> [-t tipo] — cerca nei nomi e in tutti i campi (anche riservati)."""
@@ -926,19 +978,20 @@ class Shell(cmd.Cmd):
                 and (tfilter is None or n.type == tfilter)
                 and (q in n.name.lower() or any(q in v.lower() for v in n.attrs.values()))]
         for n in hits:
-            print(f"{label(n)}  {c(n.path, '2')}")
-        print(c(f"{len(hits)} risultati", "2"))
+            self.out(f"{label(n)}  {c(n.path, '2')}")
+        self.out(c(f"{len(hits)} risultati", "2"))
 
     def do_summary(self, line: str) -> None:
         """summary [-d N] — dashboard e grafo completo."""
         tokens = shlex.split(line)
         depth = int(tokens[1]) if len(tokens) == 2 and tokens[0] == "-d" else None
-        print("\n".join(summary(self.root, self.path, depth)))
+        self.out("\n".join(summary(self.root, self.path, depth)))
 
     def do_types(self, line: str) -> None:
         """types — tipi di nodo e relativi campi."""
         for k, t in TYPES.items():
-            print(c(f"{t.icon} {k}", f"1;{t.color}") + c(f"  {t.label} — nome: {t.name_hint}", "2"))
+            self.out(c(f"{t.icon} {k}", f"1;{t.color}")
+                     + c(f"  {t.label} — nome: {t.name_hint}", "2"))
             for f in t.fields:
                 extra = []
                 if f.required:
@@ -947,39 +1000,56 @@ class Shell(cmd.Cmd):
                     extra.append("/".join(f.choices))
                 if f.private:
                     extra.append("riservato")
-                print(f"    {f.key:<17}{c(', '.join(extra), '2')}")
+                self.out(f"    {f.key:<17}{c(', '.join(extra), '2')}")
 
     # --- comandi: sessione --------------------------------------------------
     def do_save(self, line: str) -> None:
         """save — salva subito (il salvataggio è comunque automatico a ogni modifica)."""
         self.commit()
-        print(c(f"✓ salvato in {self.path}", "32"))
+        self.out(c(f"✓ salvato in {self.path}", "32"))
+
+    def do_web(self, line: str) -> None:
+        """web — riapre la pagina nel browser e ne stampa l'URL."""
+        if self.web:
+            self.out(c("sei già nella vista web", "2"))
+            return
+        srv = start_web(self.root, self.path, open_browser=True)
+        self.out(c("vista web: ", "1;32") + srv.url)
 
     def do_exit(self, line: str) -> bool:
         """exit — esce (anche quit o Ctrl-D)."""
+        if self.web:
+            self.out(c("nel browser non c'è niente da chiudere: per fermare il server esci "
+                       "dalla shell nel terminale", "2"))
+            return False
         return True
 
     do_quit = do_exit
 
     def do_EOF(self, line: str) -> bool:
-        print()
-        return True
+        self.out()
+        return not self.web
 
     def do_help(self, arg: str) -> None:
         if arg:
             fn = getattr(self, f"do_{arg}", None)
-            print(fn.__doc__ if fn and fn.__doc__ else f"nessun aiuto per '{arg}'")
+            self.out(fn.__doc__ if fn and fn.__doc__ else f"nessun aiuto per '{arg}'")
             return
         seen = set()
         for name in self.get_names():
             if not name.startswith("do_") or name == "do_EOF":
                 continue
+            if not self.web and name[3:] in WRITE_CMDS:
+                continue
             fn = getattr(self, name)
             if fn in seen or not fn.__doc__:
                 continue
             seen.add(fn)
-            print("  " + fn.__doc__.splitlines()[0])
-        print(c("  help <comando> per i dettagli", "2"))
+            self.out("  " + fn.__doc__.splitlines()[0])
+        self.out(c("  help <comando> per i dettagli", "2"))
+        if not self.web:
+            self.out(c("  sola lettura: mk/edit/rename/mv/rm si usano dal terminale nella pagina web",
+                       "2"))
 
     # --- completamento ------------------------------------------------------
     def _complete_path(self, text: str, line: str, begidx: int, endidx: int) -> list[str]:
@@ -1008,6 +1078,1267 @@ class Shell(cmd.Cmd):
 
 
 # --------------------------------------------------------------------------- #
+# Vista web: serializzazione
+# --------------------------------------------------------------------------- #
+def node_json(n: Node, parent: Node | None = None) -> dict:
+    t = TYPES.get(n.type)
+    fields = []
+    known = set()
+    if t:
+        for f in t.fields:
+            known.add(f.key)
+            if n.attrs.get(f.key):
+                fields.append({"k": f.key, "l": f.label, "v": n.attrs[f.key], "p": f.private})
+    for k, v in n.attrs.items():
+        if k not in known and v:
+            fields.append({"k": k, "l": k, "v": v, "p": False, "x": True})
+    return {
+        "id": n.id, "name": n.name, "type": n.type, "path": n.path,
+        "info": short_info(n) if n.type != "root" else "",
+        "edge": edge_label(parent.type, n.type) if parent else "",
+        "created": n.created, "fields": fields,
+        "children": [node_json(ch, n) for ch in n.children],
+    }
+
+
+def stats_json(root: Node) -> dict:
+    st = analyze(root)
+    ids = lambda lst: [n.id for n in lst]  # noqa: E731
+    checks = [
+        ("IP in conflitto", True, len(st["conflicts"]),
+         [n.id for n in st["nodes"] if n.type == "ip" and n.name in st["conflicts"]]),
+        ("Domini in scadenza ≤30gg", True, len(st["expiring"]), ids(st["expiring"])),
+        ("Host/server senza IP", False, len(st["host_no_ip"]), ids(st["host_no_ip"])),
+        ("Host non assegnati", False, len(st["host_unassigned"]), ids(st["host_unassigned"])),
+        ("Dipendenti senza asset", False, len(st["emp_no_asset"]), ids(st["emp_no_asset"])),
+        ("Software multi-versione", False, len(st["sw_multi"]),
+         [n.id for n in st["nodes"] if n.type == "software" and n.name in st["sw_multi"]]),
+    ]
+    return {
+        "total": len(st["nodes"]),
+        "by_type": [{"key": k, "plural": t.plural, "icon": t.icon,
+                     "count": st["by_type"].get(k, 0)} for k, t in TYPES.items()],
+        "net": [{"k": k, "n": st["net"].get(k, 0)} for k in NETWORK_KINDS],
+        "services": [{"k": k, "n": v} for k, v in st["services"].most_common(8)],
+        "software": [{"k": k, "n": len(v), "versions": sorted(set(v))}
+                     for k, v in sorted(st["software"].items(), key=lambda kv: -len(kv[1]))[:8]],
+        "checks": [{"label": a, "severe": b, "count": cnt, "ids": i}
+                   for a, b, cnt, i in checks],
+        "conflicts": [{"ip": ip, "owners": [o.path for o in owners]}
+                      for ip, owners in st["conflicts"].items()],
+    }
+
+
+def types_json() -> dict:
+    return {k: {"label": t.label, "plural": t.plural, "icon": t.icon, "hint": t.name_hint,
+                "fields": [{"k": f.key, "req": f.required, "choices": list(f.choices),
+                            "priv": f.private} for f in t.fields]}
+            for k, t in TYPES.items()}
+
+
+# --------------------------------------------------------------------------- #
+# Vista web: pagina
+# --------------------------------------------------------------------------- #
+PAGE = r"""<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>netgraph</title>
+<style>
+:root{
+  --sans: Inter, "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", sans-serif;
+  --mono: "JetBrains Mono", "Fira Code", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --bg:#f3f5fa; --bg2:#e8ecf5; --panel:#ffffff; --line:#dce2ee; --fg:#17203a; --mut:#65708f;
+  --card:#ffffff; --card-b:#d2d9e8; --acc:#4f6bed; --link:#b3bdd4; --xlink:#9333ea;
+  --warn:#e11d48; --ok:#16a34a; --amber:#d97706; --dot:#d6dceb; --shadow:0 1px 2px rgba(20,30,60,.08);
+  --t-root:#17203a; --t-gruppo:#64748b; --t-dipendente:#d97706; --t-host:#2563eb; --t-server:#9333ea;
+  --t-software:#16a34a; --t-rete:#db2777; --t-ip:#0d9488; --t-dominio:#e11d48;
+  --th:260px; color-scheme:light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0a0f1e; --bg2:#121a31; --panel:#0e1528; --line:#1c2540; --fg:#e3e8fa; --mut:#8691b5;
+    --card:#121a32; --card-b:#25304f; --acc:#7c96ff; --link:#313e68; --xlink:#c084fc;
+    --warn:#fb7185; --ok:#4ade80; --amber:#fbbf24; --dot:#18213b; --shadow:0 1px 3px rgba(0,0,0,.4);
+    --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
+    --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0a0f1e; --bg2:#121a31; --panel:#0e1528; --line:#1c2540; --fg:#e3e8fa; --mut:#8691b5;
+  --card:#121a32; --card-b:#25304f; --acc:#7c96ff; --link:#313e68; --xlink:#c084fc;
+  --warn:#fb7185; --ok:#4ade80; --amber:#fbbf24; --dot:#18213b; --shadow:0 1px 3px rgba(0,0,0,.4);
+  --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
+  --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:grid;grid-template-columns:minmax(0,1fr) 360px;grid-template-rows:auto minmax(0,1fr) auto;
+  grid-template-areas:"hdr hdr" "stage side" "term term";background:var(--bg);color:var(--fg);
+  font:13px/1.45 var(--sans);overflow:hidden}
+body.noside{grid-template-columns:minmax(0,1fr) 0}
+body.noside #side{display:none}
+button{font:inherit;color:inherit;background:none;border:1px solid transparent;border-radius:7px;cursor:pointer;padding:4px 8px}
+button:disabled{cursor:default}
+code{font-family:var(--mono)}
+
+header{grid-area:hdr;display:flex;align-items:center;gap:16px;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--panel);min-width:0}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.logo{flex:none;width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:var(--acc);color:#fff;font-size:15px}
+#title{font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mut{color:var(--mut)}
+#meta{font-size:11.5px;font-family:var(--mono);white-space:nowrap}
+.search{flex:1;max-width:440px;margin-left:auto;position:relative;min-width:120px}
+.search input{width:100%;padding:7px 64px 7px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit;outline:none}
+.search input:focus{border-color:var(--acc)}
+#qn{position:absolute;right:10px;top:50%;transform:translateY(-50%);font-size:11px;font-family:var(--mono)}
+.tools{display:flex;align-items:center;gap:2px}
+.tools button{min-width:30px;height:30px;color:var(--mut);padding:0 7px}
+.tools button:hover{background:var(--bg2);color:var(--fg)}
+.tools button.on{color:var(--acc)}
+.live{font-size:11px;margin-left:8px;color:var(--ok);white-space:nowrap}
+.live.off{color:var(--warn)}
+
+#stage{grid-area:stage;position:relative;overflow:hidden;background-color:var(--bg);
+  background-image:radial-gradient(var(--dot) 1.1px,transparent 1.3px);background-size:22px 22px}
+#graph{width:100%;height:100%;display:block;cursor:grab;user-select:none;touch-action:none}
+#graph.drag{cursor:grabbing}
+#graph text{font-family:var(--sans)}
+.node{cursor:pointer}
+.node .card{fill:var(--card);stroke:var(--card-b);stroke-width:1;filter:drop-shadow(var(--shadow))}
+.node .acc{fill:var(--c)}
+.node .ic-bg{fill:var(--c);opacity:.15}
+.node .ic{fill:var(--c);font-size:13px;text-anchor:middle;dominant-baseline:central}
+.node .nm{fill:var(--fg);font-weight:600;font-size:13px}
+.node .sub{fill:var(--mut);font-size:11px;font-family:var(--mono) !important}
+.node:hover .card{stroke:var(--c)}
+.node.sel .card{stroke:var(--c);stroke-width:2.2}
+.node.twin .card{stroke:var(--xlink);stroke-width:1.6}
+.node.hit .card{stroke:var(--amber);stroke-width:2.2}
+.node.warn .card{stroke:var(--warn);stroke-width:1.8;stroke-dasharray:5 3}
+.node .cwdm{fill:var(--acc);font-size:13px;font-weight:700;dominant-baseline:central;display:none}
+.node.cwd .cwdm{display:block}
+.node.dim{opacity:.2}
+.node.flash .card{animation:flash 1.8s ease-out}
+@keyframes flash{0%,25%{fill:color-mix(in srgb,var(--c) 40%,var(--card));stroke:var(--c);stroke-width:3}100%{fill:var(--card)}}
+.knob circle{fill:var(--bg2);stroke:var(--card-b)}
+.knob:hover circle{stroke:var(--c)}
+.knob text{fill:var(--mut);font-size:12px;font-weight:700;text-anchor:middle;dominant-baseline:central}
+.badge rect{fill:color-mix(in srgb,var(--c) 14%,var(--card));stroke:color-mix(in srgb,var(--c) 45%,transparent)}
+.badge text{fill:var(--c);font-size:11px;font-weight:600;text-anchor:middle;dominant-baseline:central}
+.link{fill:none;stroke:var(--link);stroke-width:1.4}
+.link.hl{stroke:var(--acc);stroke-width:2.2}
+.link.dim,.elbl.dim{opacity:.15}
+.elbl{fill:var(--mut);font-size:10.5px;font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+.nolabels .elbl{display:none}
+.xlink{fill:none;stroke:var(--xlink);stroke-width:1.3;stroke-dasharray:5 4;opacity:.5}
+.xlink.hl{opacity:1;stroke-width:2.2}
+.noxlinks .xlink{display:none}
+
+.overlay{position:absolute;z-index:2}
+#markbar{top:12px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:5px 6px 5px 14px;border-radius:99px;background:var(--panel);border:1px solid var(--amber);box-shadow:0 4px 16px rgba(0,0,0,.12);font-size:12px}
+#markbar[hidden]{display:none}
+#markbar button{padding:2px 8px;border-radius:99px;color:var(--mut)}
+#markbar button:hover{background:var(--bg2);color:var(--fg)}
+#legend{left:12px;bottom:12px;display:flex;flex-wrap:wrap;gap:4px;max-width:calc(100% - 120px)}
+#legend button{display:flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;background:var(--panel);border:1px solid var(--line);font-size:11.5px;color:var(--mut)}
+#legend button span{color:var(--c)}
+#legend button:hover{color:var(--fg);border-color:var(--c)}
+#zoom{right:12px;bottom:12px;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:9px;background:var(--panel);overflow:hidden}
+#zoom button{width:32px;height:30px;border-radius:0;color:var(--mut);font-size:15px;padding:0}
+#zoom button:hover{background:var(--bg2);color:var(--fg)}
+#empty{inset:0;display:grid;place-items:center;pointer-events:none}
+#empty[hidden]{display:none}
+#empty div{pointer-events:auto;max-width:430px;padding:20px 22px;border-radius:14px;background:var(--panel);border:1px solid var(--line);text-align:center;color:var(--mut)}
+#empty b{color:var(--fg);display:block;font-size:15px;margin-bottom:6px}
+#empty code{display:block;margin-top:10px;padding:8px;border-radius:8px;background:var(--bg2);color:var(--fg);font-size:12px;text-align:left}
+
+#side{grid-area:side;border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0;min-width:0}
+.tabs{display:flex;gap:2px;padding:8px 12px 0;border-bottom:1px solid var(--line)}
+.tabs button{padding:7px 12px 8px;border-radius:0;color:var(--mut);border-bottom:2px solid transparent;margin-bottom:-1px}
+.tabs button.on{color:var(--fg);border-bottom-color:var(--acc);font-weight:600}
+.pane{overflow:auto;padding:16px 16px 28px;flex:1;min-height:0}
+.pane[hidden]{display:none}
+.nd-head{display:flex;align-items:center;gap:12px}
+.nd-ic{flex:none;width:42px;height:42px;border-radius:12px;display:grid;place-items:center;font-size:20px;color:var(--c);background:color-mix(in srgb,var(--c) 14%,transparent)}
+.nd-name{font-size:16px;font-weight:700;word-break:break-all}
+.nd-type{color:var(--mut);font-size:12px}
+.nd-path{margin-top:10px;font-family:var(--mono);font-size:11.5px;color:var(--mut);word-break:break-all;padding:6px 8px;border-radius:7px;background:var(--bg)}
+.nd-info{margin-top:8px;font-family:var(--mono);font-size:12px;color:var(--c)}
+.acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.act{border:1px solid var(--line);padding:4px 10px;font-size:12px;border-radius:8px;background:var(--bg)}
+.act:hover{border-color:var(--acc);color:var(--acc)}
+.act.danger:hover{border-color:var(--warn);color:var(--warn)}
+.pane section{margin-top:20px}
+.pane h3{display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
+.pane h3 .mut{font-weight:400;text-transform:none;letter-spacing:0}
+.pane h3 button{margin-left:auto;font-size:11px;text-transform:none;letter-spacing:0;font-weight:500;color:var(--acc);padding:1px 6px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0;font-size:12.5px}
+dt{color:var(--mut)}
+dd{margin:0;word-break:break-word;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
+dd.extra .v{font-style:italic}
+dd.priv .v{filter:blur(5px);transition:filter .15s}
+body.reveal dd.priv .v,dd.priv:hover .v{filter:none}
+.tag{font-size:10px;padding:0 6px;border-radius:99px;color:var(--amber);border:1px solid color-mix(in srgb,var(--amber) 45%,transparent)}
+.keys{margin:10px 0 0;font-size:12px;line-height:1.9}
+.keys code{font-size:11px;padding:1px 6px;border-radius:6px;background:var(--bg2);cursor:pointer;white-space:nowrap}
+.keys code.req{color:var(--acc)}
+.keys code:hover{outline:1px solid var(--acc)}
+.kids{display:flex;flex-wrap:wrap;gap:5px}
+.kid{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:8px;border:1px solid var(--line);font-size:12px;background:var(--bg);max-width:100%}
+.kid span{color:var(--c)}
+.kid i{color:var(--mut);font-size:10.5px}
+.kid:hover{border-color:var(--c)}
+.twinp{display:block;width:100%;text-align:left;font-family:var(--mono);font-size:11.5px;padding:5px 8px;border-radius:7px;color:var(--xlink);word-break:break-all}
+.twinp:hover{background:var(--bg2)}
+.help{font-size:12px;color:var(--mut);line-height:1.6}
+.help code{color:var(--fg);background:var(--bg2);padding:1px 5px;border-radius:5px;font-size:11.5px}
+
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.kpis div{padding:10px 8px;border-radius:10px;background:var(--bg);border:1px solid var(--line);text-align:center}
+.kpis b{display:block;font-size:19px;line-height:1.1}
+.kpis span{font-size:10.5px;color:var(--mut)}
+.kpis .bad b{color:var(--warn)} .kpis .good b{color:var(--ok)}
+.row{display:flex;align-items:center;gap:8px;width:100%;padding:5px 6px;border-radius:7px;text-align:left;font-size:12.5px}
+.row:not(:disabled):hover{background:var(--bg2)}
+.row .m{width:18px;text-align:center;color:var(--c,var(--mut))}
+.row .l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row b{font-variant-numeric:tabular-nums;min-width:26px;text-align:right}
+.row .bar{width:80px;height:6px;border-radius:9px;background:var(--bg2);overflow:hidden}
+.row .bar i{display:block;height:100%;background:var(--c,var(--acc));border-radius:9px}
+.chk.ok .m{color:var(--ok)} .chk.ok{color:var(--mut)}
+.chk.wrn .m{color:var(--amber)} .chk.sev .m,.chk.sev b{color:var(--warn)}
+.vers{display:flex;gap:4px;flex-wrap:wrap}
+.vers code{font-size:10.5px;padding:0 5px;border-radius:5px;background:var(--bg2)}
+.vers.multi code{color:var(--amber)}
+.conf{font-size:12px;font-family:var(--mono);padding:4px 6px;color:var(--warn);word-break:break-all}
+
+#term{grid-area:term;height:var(--th);display:flex;flex-direction:column;background:#090d19;color:#d5dbef;
+  border-top:1px solid #1c2540;position:relative;font:12.5px/1.5 var(--mono);color-scheme:dark}
+#term.min{height:34px}
+#term.min #tout,#term.min .tin{display:none}
+#grip{position:absolute;top:-4px;left:0;right:0;height:8px;cursor:ns-resize;z-index:3}
+.thead{flex:none;display:flex;align-items:center;gap:10px;padding:0 10px 0 14px;height:34px;border-bottom:1px solid #182038;color:#8691b5;font:12px var(--sans)}
+.thead b{color:#c9d1ec;font-weight:600}
+.thead .sp{flex:1}
+.thead button{color:#8691b5;padding:2px 8px}
+.thead button:hover{color:#fff;background:#151d35}
+#tout{flex:1;overflow:auto;padding:8px 14px 2px}
+.tl{white-space:pre;min-height:1.5em}
+.tl.echo{color:#e3e8fa;margin-top:6px}
+.tl.err{color:#ff7b8a} .tl.warn{color:#f2cc60} .tl.dim,.tl.intro{color:#8691b5;white-space:pre-wrap}
+.pr{color:#7c96ff;font-weight:600}
+.tin{flex:none;display:flex;align-items:center;gap:8px;padding:4px 14px 10px}
+#tprompt{color:#7c96ff;font-weight:600;white-space:nowrap;max-width:45%;overflow:hidden;text-overflow:ellipsis}
+#tin{flex:1;min-width:0;background:none;border:none;outline:none;color:#fff;font:inherit;caret-color:#7c96ff}
+#tin::placeholder{color:#4b5578}
+#term.busy #tprompt{opacity:.5}
+.b{font-weight:700} .d{opacity:.62} .i{font-style:italic} .v{background:#c9d1ec;color:#090d19}
+.c31{color:#ff7b8a} .c32{color:#7ee787} .c33{color:#f2cc60} .c34{color:#7fa8ff}
+.c35{color:#d2a8ff} .c36{color:#76e3ea} .c37{color:#c9d1d9}
+
+@media (max-width:860px){
+  body,body.noside{grid-template-columns:minmax(0,1fr) 0}
+  #side{display:none;position:fixed;right:0;top:47px;bottom:var(--th);width:min(360px,92vw);z-index:5;box-shadow:-8px 0 24px rgba(0,0,0,.2)}
+  body.sideopen #side{display:flex}
+  #meta,.live span{display:none}
+  .search{max-width:none}
+  header{gap:8px;padding:8px 10px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="logo">◉</div><div style="min-width:0"><div id="title">netgraph</div><div id="meta" class="mut">caricamento…</div></div></div>
+  <div class="search"><input id="q" placeholder="Cerca nodi, IP, campi…" autocomplete="off" spellcheck="false"><span id="qn" class="mut"></span></div>
+  <div class="tools">
+    <button id="b-fit" title="Adatta alla vista (F)">⤢</button>
+    <button id="b-exp" title="Espandi tutto">⊞</button>
+    <button id="b-col" title="Comprimi al primo livello">⊟</button>
+    <button id="b-lbl" class="on" title="Etichette degli archi">ab</button>
+    <button id="b-x" class="on" title="Collegamenti tra occorrenze dello stesso oggetto">⇢</button>
+    <button id="b-theme" title="Tema chiaro/scuro">◐</button>
+    <button id="b-side" title="Pannello laterale">☰</button>
+    <span id="live" class="live off" title="Aggiornamento in tempo reale">● <span>offline</span></span>
+  </div>
+</header>
+<main id="stage">
+  <svg id="graph" aria-label="Grafo dell'infrastruttura"><g id="vp"><g id="l-links"></g><g id="l-x"></g><g id="l-lbl"></g><g id="l-nodes"></g></g></svg>
+  <div id="markbar" class="overlay" hidden><span id="marktxt"></span><button id="markx" title="Rimuovi evidenziazione">✕</button></div>
+  <div id="legend" class="overlay"></div>
+  <div id="zoom" class="overlay"><button id="z-in" title="Zoom avanti">+</button><button id="z-out" title="Zoom indietro">−</button></div>
+  <div id="empty" class="overlay" hidden><div><b>Il grafo è vuoto</b>Crea il primo nodo dal terminale qui sotto, ad esempio:<code>mk Sede-Milano gruppo descrizione="Sede principale"</code></div></div>
+</main>
+<aside id="side">
+  <nav class="tabs"><button data-tab="node" class="on">Nodo</button><button data-tab="dash">Dashboard</button></nav>
+  <div id="p-node" class="pane"></div>
+  <div id="p-dash" class="pane" hidden></div>
+</aside>
+<section id="term">
+  <div id="grip" title="Trascina per ridimensionare"></div>
+  <div class="thead"><b>Terminale</b><span id="tmini"></span><span class="sp"></span><button id="tclear" title="Pulisci (Ctrl+L)">pulisci</button><button id="tmin" title="Mostra/nascondi (Ctrl+`)">▾</button></div>
+  <div id="tout"></div>
+  <div class="tin"><span id="tprompt"></span><input id="tin" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="help per i comandi"></div>
+</section>
+<script>
+"use strict";
+(() => {
+const TOKEN = "__TOKEN__";
+const NS = "http://www.w3.org/2000/svg";
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (ch) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage non disponibile */ } },
+};
+async function api(path, body) {
+  const opt = { headers: { "X-Netgraph-Token": TOKEN }, cache: "no-store" };
+  if (body !== undefined) {
+    opt.method = "POST";
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opt);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+const KNOWN = new Set(["root","gruppo","dipendente","host","server","software","rete","ip","dominio"]);
+const tk = (t) => (KNOWN.has(t) ? t : "gruppo");
+const shq = (s) => (/^[\w.\/:@%+=,-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'");
+
+/* ---------------- misure testo ---------------- */
+const cs = getComputedStyle(document.documentElement);
+const SANS = cs.getPropertyValue("--sans").trim() || "sans-serif";
+const MONO = cs.getPropertyValue("--mono").trim() || "monospace";
+const FN = `600 13px ${SANS}`, FS = `11px ${MONO}`, FB = `600 11px ${SANS}`;
+const ctx2 = document.createElement("canvas").getContext("2d");
+function tw(t, f) { ctx2.font = f; return ctx2.measureText(t).width; }
+function clipText(t, f, max) {
+  if (tw(t, f) <= max) return t;
+  let lo = 0, hi = t.length;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (tw(t.slice(0, m) + "…", f) <= max) lo = m; else hi = m - 1; }
+  return t.slice(0, lo) + "…";
+}
+
+/* ---------------- stato ---------------- */
+let G = null, version = null, rootN = null;
+let nodes = new Map(), byPath = new Map(), twinGroups = [], warnIds = new Set();
+let collapsed = new Set();
+let selected = null, hovered = null, cwd = "/";
+let mark = null;
+const search = { q: "", hits: [], i: -1 };
+const T = { x: 40, y: 40, k: 1 };
+let vis = [], visSet = new Set(), xPairs = [];
+const els = new Map();
+const ROW = 46, GAPG = 12, GAPX = 92, MAXT = 230;
+
+const svg = $("#graph"), vp = $("#vp"), stage = $("#stage");
+const L = { links: $("#l-links"), x: $("#l-x"), lbl: $("#l-lbl"), nodes: $("#l-nodes") };
+const icon = (n) => (n.type === "root" ? "◉" : (G.types[n.type] || {}).icon || "?");
+const ckey = () => "netgraph:collapsed:" + (G ? G.file : "");
+
+/* ---------------- modello ---------------- */
+function ingest(data) {
+  const old = nodes, first = old.size === 0;
+  const fresh = new Map();
+  byPath = new Map();
+  const walk = (o, parent, depth) => {
+    const p = old.get(o.id);
+    const n = { id: o.id, name: o.name, type: o.type, path: o.path, info: o.info, edge: o.edge,
+      created: o.created, fields: o.fields, parent, depth, kids: [],
+      x: p ? p.x : undefined, y: p ? p.y : undefined };
+    fresh.set(n.id, n); byPath.set(n.path, n);
+    if (parent) parent.kids.push(n);
+    for (const ch of o.children) walk(ch, n, depth + 1);
+    n.desc = n.kids.reduce((a, k) => a + 1 + k.desc, 0);
+    return n;
+  };
+  rootN = walk(data.tree, null, 0);
+  nodes = fresh;
+  const groups = new Map();
+  for (const n of nodes.values()) {
+    n.twins = [];
+    if (n.type === "root" || n.type === "gruppo") continue;
+    const k = n.type + "\u0000" + n.name;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(n);
+  }
+  twinGroups = [...groups.values()].filter((g) => g.length > 1);
+  twinGroups.forEach((g) => g.forEach((n) => { n.twins = g.filter((m) => m !== n); }));
+  warnIds = new Set(data.stats.checks[0].ids);
+  for (const n of nodes.values()) prep(n);
+  return first ? [] : [...nodes.keys()].filter((id) => !old.has(id));
+}
+function prep(n) {
+  n.sub = n.type === "root" ? `${G.stats.total} nodi` : n.type + (n.info ? " · " + n.info : "");
+  n.nmT = clipText(n.name, FN, MAXT);
+  n.subT = clipText(n.sub, FS, MAXT);
+  n.w = Math.ceil(Math.max(tw(n.nmT, FN), tw(n.subT, FS))) + 54 + (n.kids.length ? 22 : 0);
+}
+function expandTo(n) {
+  let p = n && n.parent, ch = false;
+  while (p) { if (collapsed.delete(p.id)) ch = true; p = p.parent; }
+  return ch;
+}
+const saveCollapsed = () => store.set(ckey(), [...collapsed]);
+
+/* ---------------- layout ---------------- */
+function layout() {
+  const out = [], colW = [];
+  let cur = 0, lastP;
+  const lay = (n) => {
+    out.push(n);
+    colW[n.depth] = Math.max(colW[n.depth] || 0, n.w);
+    const ks = collapsed.has(n.id) ? [] : n.kids;
+    if (!ks.length) {
+      if (lastP !== undefined && lastP !== n.parent) cur += GAPG;
+      n.ty = cur; cur += ROW; lastP = n.parent;
+    } else {
+      ks.forEach(lay);
+      n.ty = (ks[0].ty + ks[ks.length - 1].ty) / 2;
+    }
+  };
+  lay(rootN);
+  const colX = [0];
+  for (let d = 1; d < colW.length; d++) colX[d] = colX[d - 1] + colW[d - 1] + GAPX;
+  out.forEach((n) => { n.tx = colX[n.depth]; });
+  return out;
+}
+
+/* ---------------- rendering SVG ---------------- */
+function mk(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+const sig = (n) => [n.nmT, n.subT, n.w, n.kids.length, collapsed.has(n.id), n.desc, n.edge, n.type].join("|");
+function buildNode(n) {
+  const g = mk("g", { class: "node" }, L.nodes);
+  g.dataset.id = n.id;
+  g.style.setProperty("--c", `var(--t-${tk(n.type)})`);
+  mk("title", {}, g).textContent = n.path;
+  mk("text", { class: "cwdm", x: -17, y: 0 }, g).textContent = "❯";
+  mk("rect", { class: "card", x: 0, y: -18, width: n.w, height: 36, rx: 10 }, g);
+  mk("rect", { class: "acc", x: 3, y: -10, width: 3, height: 20, rx: 1.5 }, g);
+  mk("circle", { class: "ic-bg", cx: 22, cy: 0, r: 11 }, g);
+  mk("text", { class: "ic", x: 22, y: 0.5 }, g).textContent = icon(n);
+  mk("text", { class: "nm", x: 40, y: -3 }, g).textContent = n.nmT;
+  mk("text", { class: "sub", x: 40, y: 11.5 }, g).textContent = n.subT;
+  if (n.kids.length) {
+    const col = collapsed.has(n.id);
+    const k = mk("g", { class: "knob", transform: `translate(${n.w - 15},0)` }, g);
+    mk("circle", { r: 8 }, k);
+    mk("text", { y: 0.5 }, k).textContent = col ? "+" : "−";
+    k.addEventListener("click", (ev) => { ev.stopPropagation(); toggle(n.id); });
+    k.addEventListener("dblclick", (ev) => ev.stopPropagation());
+    if (col) {
+      const t = "+" + n.desc, bw = tw(t, FB) + 14;
+      const b = mk("g", { class: "badge", transform: `translate(${n.w + 8},0)` }, g);
+      mk("rect", { x: 0, y: -9, width: bw, height: 18, rx: 9 }, b);
+      mk("text", { x: bw / 2, y: 0.5 }, b).textContent = t;
+    }
+  }
+  g.addEventListener("click", () => select(g.dataset.id, { panel: true }));
+  g.addEventListener("dblclick", (ev) => { ev.preventDefault(); toggle(g.dataset.id); });
+  g.addEventListener("mouseenter", () => hover(g.dataset.id));
+  g.addEventListener("mouseleave", () => hover(null));
+  const e = { g, sig: sig(n) };
+  if (n.parent) {
+    e.link = mk("path", { class: "link" }, L.links);
+    if (n.edge) { e.lbl = mk("text", { class: "elbl", "text-anchor": "end" }, L.lbl); e.lbl.textContent = n.edge; }
+  }
+  return e;
+}
+function kill(e) { e.g.remove(); if (e.link) e.link.remove(); if (e.lbl) e.lbl.remove(); }
+
+function render(animate = true) {
+  vis = layout();
+  visSet = new Set(vis);
+  for (const [id, e] of els) {
+    const n = nodes.get(id);
+    if (!n || !visSet.has(n) || e.sig !== sig(n)) { kill(e); els.delete(id); }
+  }
+  for (const n of vis) {
+    if (!els.has(n.id)) els.set(n.id, buildNode(n));
+    if (n.x === undefined) {
+      const p = n.parent;
+      if (p && p.x !== undefined) { n.x = p.x + p.w * 0.5; n.y = p.y; } else { n.x = n.tx; n.y = n.ty; }
+    }
+  }
+  L.x.replaceChildren();
+  xPairs = [];
+  for (const grp of twinGroups) {
+    const v = grp.filter((n) => visSet.has(n)).sort((a, b) => a.ty - b.ty);
+    for (let i = 1; i < v.length; i++) xPairs.push({ a: v[i - 1], b: v[i], el: mk("path", { class: "xlink" }, L.x) });
+  }
+  classes();
+  tween(animate);
+  $("#empty").hidden = rootN.kids.length > 0;
+}
+let anim = 0;
+function tween(animate) {
+  const from = vis.map((n) => [n.x, n.y]);
+  const t0 = performance.now(), D = animate ? 380 : 0;
+  cancelAnimationFrame(anim);
+  const step = (now) => {
+    const t = D ? Math.min(1, (now - t0) / D) : 1, e = 1 - Math.pow(1 - t, 3);
+    vis.forEach((n, i) => { n.x = from[i][0] + (n.tx - from[i][0]) * e; n.y = from[i][1] + (n.ty - from[i][1]) * e; });
+    paint();
+    if (t < 1) anim = requestAnimationFrame(step);
+  };
+  if (D) anim = requestAnimationFrame(step); else step(t0);
+}
+function paint() {
+  for (const n of vis) {
+    const e = els.get(n.id);
+    e.g.setAttribute("transform", `translate(${n.x.toFixed(1)},${n.y.toFixed(1)})`);
+    if (e.link) {
+      const p = n.parent, x1 = p.x + p.w, y1 = p.y, x2 = n.x, y2 = n.y, m = (x1 + x2) / 2;
+      e.link.setAttribute("d", `M${x1.toFixed(1)},${y1.toFixed(1)}C${m.toFixed(1)},${y1.toFixed(1)} ${m.toFixed(1)},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`);
+      if (e.lbl) { e.lbl.setAttribute("x", (x2 - 8).toFixed(1)); e.lbl.setAttribute("y", (y2 - 6).toFixed(1)); }
+    }
+  }
+  for (const { a, b, el } of xPairs) {
+    const x1 = a.x + a.w, x2 = b.x + b.w;
+    const bx = Math.max(x1, x2) + 36 + Math.min(150, Math.abs(b.y - a.y) * 0.2);
+    el.setAttribute("d", `M${x1.toFixed(1)},${a.y.toFixed(1)}C${bx.toFixed(1)},${a.y.toFixed(1)} ${bx.toFixed(1)},${b.y.toFixed(1)} ${x2.toFixed(1)},${b.y.toFixed(1)}`);
+  }
+}
+function classes() {
+  const hl = mark ? mark.ids : (search.q ? new Set(search.hits.map((n) => n.id)) : null);
+  const cwdN = byPath.get(cwd);
+  const focus = (hovered && nodes.get(hovered)) || nodes.get(selected);
+  const path = new Set();
+  for (let p = focus; p; p = p.parent) path.add(p.id);
+  const twinSet = new Set(focus ? focus.twins.map((t) => t.id) : []);
+  for (const n of vis) {
+    const e = els.get(n.id), cl = e.g.classList, out = !!hl && !hl.has(n.id);
+    cl.toggle("sel", n.id === selected);
+    cl.toggle("cwd", n === cwdN);
+    cl.toggle("dim", out);
+    cl.toggle("hit", !!hl && hl.has(n.id));
+    cl.toggle("warn", warnIds.has(n.id));
+    cl.toggle("twin", twinSet.has(n.id));
+    if (e.link) { e.link.classList.toggle("hl", path.has(n.id)); e.link.classList.toggle("dim", out); }
+    if (e.lbl) e.lbl.classList.toggle("dim", out);
+  }
+  for (const p of xPairs) {
+    p.el.classList.toggle("hl", !!focus && p.a.type === focus.type && p.a.name === focus.name);
+  }
+}
+function flash(ids) {
+  ids.forEach((id) => {
+    const e = els.get(id);
+    if (!e) return;
+    e.g.classList.remove("flash");
+    void e.g.getBBox;
+    e.g.classList.add("flash");
+    setTimeout(() => e.g.classList.remove("flash"), 1900);
+  });
+}
+
+/* ---------------- interazione grafo ---------------- */
+function toggle(id) {
+  const n = nodes.get(id);
+  if (!n || !n.kids.length) return;
+  if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id);
+  saveCollapsed();
+  render();
+}
+function select(id, opts = {}) {
+  const n = nodes.get(id);
+  if (!n) return;
+  selected = id;
+  if (opts.setCwd !== false) { cwd = n.path; updatePrompt(); }
+  if (expandTo(n)) { saveCollapsed(); render(); }
+  if (opts.center) centerOn(n);
+  classes();
+  renderPanel();
+  if (opts.panel) showTab("node");
+}
+function hover(id) { hovered = id; classes(); }
+
+function applyT() {
+  vp.setAttribute("transform", `translate(${T.x},${T.y}) scale(${T.k})`);
+  const s = 22 * T.k * (T.k < 0.5 ? 2 : 1);
+  stage.style.backgroundSize = `${s}px ${s}px`;
+  stage.style.backgroundPosition = `${T.x}px ${T.y}px`;
+}
+let tAnim = 0;
+function animT(to, ms = 340) {
+  const from = { ...T }, t0 = performance.now();
+  cancelAnimationFrame(tAnim);
+  const step = (now) => {
+    const t = Math.min(1, (now - t0) / ms), e = 1 - Math.pow(1 - t, 3);
+    T.x = from.x + (to.x - from.x) * e; T.y = from.y + (to.y - from.y) * e; T.k = from.k + (to.k - from.k) * e;
+    applyT();
+    if (t < 1) tAnim = requestAnimationFrame(step);
+  };
+  tAnim = requestAnimationFrame(step);
+}
+function centerOn(n, force = false) {
+  if (!n || n.tx === undefined) return;
+  const W = svg.clientWidth, H = svg.clientHeight;
+  const sx = T.x + n.tx * T.k, sy = T.y + n.ty * T.k, sw = n.w * T.k;
+  if (!force && sx > 40 && sx + sw < W - 40 && sy > 40 && sy < H - 40) return;
+  animT({ k: T.k, x: W / 2 - (n.tx + n.w / 2) * T.k, y: H / 2 - n.ty * T.k });
+}
+function fitView(animate = true) {
+  if (!vis.length) return;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const n of vis) {
+    x0 = Math.min(x0, n.tx); x1 = Math.max(x1, n.tx + n.w + (collapsed.has(n.id) ? 56 : 0));
+    y0 = Math.min(y0, n.ty - 20); y1 = Math.max(y1, n.ty + 20);
+  }
+  const W = svg.clientWidth, H = svg.clientHeight, pad = 48;
+  const k = clamp(Math.min((W - pad * 2) / (x1 - x0 || 1), (H - pad * 2) / (y1 - y0 || 1)), 0.08, 1.25);
+  const to = { k, x: (W - (x1 - x0) * k) / 2 - x0 * k, y: (H - (y1 - y0) * k) / 2 - y0 * k };
+  if (animate) animT(to); else { Object.assign(T, to); applyT(); }
+}
+function zoomAt(mx, my, f) {
+  cancelAnimationFrame(tAnim);
+  const k = clamp(T.k * f, 0.06, 3);
+  T.x = mx - (mx - T.x) * k / T.k; T.y = my - (my - T.y) * k / T.k; T.k = k;
+  applyT();
+}
+svg.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = svg.getBoundingClientRect();
+  zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)));
+}, { passive: false });
+let drag = null;
+svg.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || e.target.closest(".node")) return;
+  cancelAnimationFrame(tAnim);
+  drag = { x: e.clientX, y: e.clientY, tx: T.x, ty: T.y };
+  svg.setPointerCapture(e.pointerId);
+  svg.classList.add("drag");
+});
+svg.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  T.x = drag.tx + e.clientX - drag.x; T.y = drag.ty + e.clientY - drag.y;
+  applyT();
+});
+const endDrag = () => { drag = null; svg.classList.remove("drag"); };
+svg.addEventListener("pointerup", endDrag);
+svg.addEventListener("pointercancel", endDrag);
+const zoomCenter = (f) => zoomAt(svg.clientWidth / 2, svg.clientHeight / 2, f);
+$("#z-in").onclick = () => zoomCenter(1.25);
+$("#z-out").onclick = () => zoomCenter(0.8);
+$("#b-fit").onclick = () => fitView();
+$("#b-exp").onclick = () => { collapsed.clear(); saveCollapsed(); render(); setTimeout(() => fitView(), 400); };
+$("#b-col").onclick = () => {
+  for (const n of nodes.values()) if (n.depth >= 1 && n.kids.length) collapsed.add(n.id);
+  saveCollapsed(); render(); setTimeout(() => fitView(), 400);
+};
+const flip = (id, cls, key) => {
+  const b = $(id);
+  b.onclick = () => { const on = !b.classList.toggle("on"); svg.classList.toggle(cls, on); store.set(key, on); };
+  if (store.get(key, false)) { b.classList.remove("on"); svg.classList.add(cls); }
+};
+flip("#b-lbl", "nolabels", "netgraph:nolabels");
+flip("#b-x", "noxlinks", "netgraph:noxlinks");
+const themes = ["auto", "light", "dark"];
+function setTheme(t) {
+  if (t === "auto") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  $("#b-theme").title = "Tema: " + t;
+}
+let theme = store.get("netgraph:theme", "auto");
+setTheme(theme);
+$("#b-theme").onclick = () => { theme = themes[(themes.indexOf(theme) + 1) % 3]; setTheme(theme); store.set("netgraph:theme", theme); };
+const narrow = matchMedia("(max-width:860px)");
+$("#b-side").onclick = () => {
+  if (narrow.matches) document.body.classList.toggle("sideopen");
+  else { document.body.classList.toggle("noside"); store.set("netgraph:noside", document.body.classList.contains("noside")); }
+};
+if (store.get("netgraph:noside", false)) document.body.classList.add("noside");
+
+/* ---------------- ricerca ed evidenziazioni ---------------- */
+function runSearch() {
+  const q = search.q;
+  if (!q) { search.hits = []; search.i = -1; $("#qn").textContent = ""; return; }
+  search.hits = [...nodes.values()].filter((n) => n.type !== "root" && (
+    n.name.toLowerCase().includes(q) || (n.info || "").toLowerCase().includes(q) ||
+    n.fields.some((f) => String(f.v).toLowerCase().includes(q))));
+  search.hits.slice(0, 300).forEach(expandTo);
+  if (search.i >= search.hits.length) search.i = -1;
+  $("#qn").textContent = search.hits.length ? (search.i >= 0 ? `${search.i + 1}/` : "") + search.hits.length : "0";
+}
+let qT = 0;
+const qIn = $("#q");
+qIn.addEventListener("input", () => {
+  clearTimeout(qT);
+  qT = setTimeout(() => {
+    search.q = qIn.value.trim().toLowerCase(); search.i = -1;
+    if (search.q) clearMark(false);
+    runSearch(); render();
+  }, 120);
+});
+qIn.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && search.hits.length) {
+    e.preventDefault();
+    search.i = (search.i + (e.shiftKey ? -1 + search.hits.length : 1)) % search.hits.length;
+    $("#qn").textContent = `${search.i + 1}/${search.hits.length}`;
+    select(search.hits[search.i].id, { center: true, panel: true });
+  } else if (e.key === "Escape") {
+    qIn.value = ""; search.q = ""; runSearch(); render(); qIn.blur();
+  }
+});
+function setMark(label, fn) {
+  const ids = fn();
+  if (!ids.length) return;
+  qIn.value = ""; search.q = ""; runSearch();
+  mark = { label, fn, ids: new Set(ids) };
+  ids.forEach((id) => expandTo(nodes.get(id)));
+  saveCollapsed();
+  render();
+  showMarkbar();
+  centerOn(nodes.get(ids[0]));
+}
+function clearMark(re = true) { mark = null; showMarkbar(); if (re) classes(); }
+function showMarkbar() {
+  $("#markbar").hidden = !mark;
+  if (mark) $("#marktxt").innerHTML = `Evidenziati: <b>${esc(mark.label)}</b> <span class="mut">(${mark.ids.size})</span>`;
+}
+$("#markx").onclick = () => clearMark();
+const byType = (t) => () => [...nodes.values()].filter((n) => n.type === t).map((n) => n.id);
+const byField = (t, k, v) => () => [...nodes.values()].filter((n) => n.type === t && n.fields.some((f) => f.k === k && f.v === v)).map((n) => n.id);
+const byName = (t, name) => () => [...nodes.values()].filter((n) => n.type === t && n.name === name).map((n) => n.id);
+
+/* ---------------- pannello laterale ---------------- */
+function showTab(t) {
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
+  $("#p-node").hidden = t !== "node";
+  $("#p-dash").hidden = t !== "dash";
+}
+document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => showTab(b.dataset.tab); });
+
+function renderPanel() {
+  const n = nodes.get(selected) || byPath.get(cwd) || rootN;
+  if (!n) return;
+  const ty = G.types[n.type];
+  const qp = shq(n.path);
+  let h = `<div class="nd-head" style="--c:var(--t-${tk(n.type)})"><div class="nd-ic">${esc(icon(n))}</div>
+    <div style="min-width:0"><div class="nd-name">${esc(n.name)}</div><div class="nd-type">${esc(ty ? ty.label : "Radice dell'infrastruttura")}</div></div></div>
+    <div class="nd-path">${esc(n.path)}</div>`;
+  if (n.info) h += `<div class="nd-info" style="--c:var(--t-${tk(n.type)})">${esc(n.info)}</div>`;
+  const acts = [["＋ figlio", "mk ", "", n.path]];
+  if (n.type !== "root") acts.push(["✎ modifica", `edit ${qp} `]);
+  acts.push(["Aa rinomina", `rename ${qp} `]);
+  if (n.type !== "root") acts.push(["⇄ sposta", `mv ${qp} `], ["✕ elimina", `rm ${n.kids.length ? "-r " : ""}${qp}`, "danger"]);
+  h += `<div class="acts">` + acts.map(([t, cmd, cls, cd]) =>
+    `<button class="act ${cls || ""}" data-ins="${esc(cmd)}"${cd ? ` data-cd="${esc(cd)}"` : ""}>${t}</button>`).join("") + `</div>`;
+
+  if (ty) {
+    const hasPriv = n.fields.some((f) => f.p);
+    h += `<section><h3>Campi${hasPriv ? `<button id="reveal">${document.body.classList.contains("reveal") ? "nascondi riservati" : "mostra riservati"}</button>` : ""}</h3>`;
+    h += n.fields.length
+      ? `<dl>` + n.fields.map((f) => `<dt>${esc(f.l)}</dt><dd class="${f.p ? "priv" : ""}${f.x ? " extra" : ""}"><span class="v">${esc(f.v)}</span>${f.p ? '<span class="tag">riservato</span>' : ""}${f.x ? '<span class="tag">fuori schema</span>' : ""}</dd>`).join("") + `</dl>`
+      : `<p class="mut" style="margin:0">Nessun campo compilato.</p>`;
+    const missing = ty.fields.filter((f) => !n.fields.some((x) => x.k === f.k));
+    if (missing.length) {
+      h += `<p class="keys"><span class="mut">aggiungi:</span> ` + missing.map((f) =>
+        `<code class="${f.req ? "req" : ""}" title="${f.choices.length ? esc(f.choices.join(" | ")) : ""}" data-ins="${esc(`edit ${qp} ${f.k}=`)}">${esc(f.k)}</code>`).join(" ") + `</p>`;
+    }
+    h += `</section>`;
+  }
+  if (n.kids.length) {
+    h += `<section><h3>Figli <span class="mut">${n.kids.length} diretti · ${n.desc} in totale</span></h3><div class="kids">` +
+      n.kids.slice(0, 80).map((k) => `<button class="kid" data-sel="${esc(k.id)}" style="--c:var(--t-${tk(k.type)})"><span>${esc(icon(k))}</span>${esc(k.name)}${k.edge ? ` <i>${esc(k.edge)}</i>` : ""}</button>`).join("") +
+      (n.kids.length > 80 ? `<span class="mut">… altri ${n.kids.length - 80}</span>` : "") + `</div></section>`;
+  }
+  if (n.twins.length) {
+    h += `<section><h3>Presente anche in</h3>` + n.twins.map((t) => `<button class="twinp" data-sel="${esc(t.id)}">↔ ${esc(t.path)}</button>`).join("") + `</section>`;
+  }
+  if (n.type === "root") {
+    h += `<section><h3>Come si usa</h3><div class="help">
+      Clic su un nodo: lo seleziona e diventa la directory corrente del terminale.<br>
+      Doppio clic o <code>+</code>/<code>−</code>: comprime/espande il ramo.<br>
+      Trascina per spostarti, rotella per lo zoom, <code>F</code> adatta, <code>/</code> cerca.<br><br>
+      Nel terminale i campi si passano come <code>campo=valore</code>:<br>
+      <code>mk Sede-Roma gruppo</code><br><code>mk web01 server servizio=nginx porta=443</code><br>
+      <code>mk 10.0.10.14/24 ip assegnazione=statico</code><br><code>edit web01 versione=1.27</code></div></section>`;
+  } else {
+    h += `<section><h3>Metadati</h3><dl><dt>id</dt><dd><code>${esc(n.id)}</code></dd><dt>creato</dt><dd>${esc((n.created || "").replace("T", " "))}</dd></dl></section>`;
+  }
+  $("#p-node").innerHTML = h;
+}
+$("#p-node").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-ins],[data-sel],#reveal");
+  if (!t) return;
+  if (t.id === "reveal") { document.body.classList.toggle("reveal"); renderPanel(); return; }
+  if (t.dataset.sel) { select(t.dataset.sel, { center: true }); return; }
+  if (t.dataset.cd) { cwd = t.dataset.cd; updatePrompt(); classes(); }
+  insertCmd(t.dataset.ins, t.dataset.ins === "mk " ? "<nome> <tipo> campo=valore …" : "");
+});
+
+function renderDash() {
+  const s = G.stats;
+  const cnt = (k) => (s.by_type.find((t) => t.key === k) || {}).count || 0;
+  const ko = s.checks.filter((c) => c.count).length;
+  const sec = (title, body) => `<section><h3>${title}</h3>${body || '<span class="mut">—</span>'}</section>`;
+  let h = `<div class="kpis"><div><b>${s.total}</b><span>nodi</span></div><div><b>${cnt("host")}</b><span>host</span></div>
+    <div><b>${cnt("server")}</b><span>server</span></div><div class="${ko ? "bad" : "good"}"><b>${ko}</b><span>controlli KO</span></div></div>`;
+  h += sec("Controlli", s.checks.map((c, i) =>
+    `<button class="row chk ${c.count ? (c.severe ? "sev" : "wrn") : "ok"}" data-check="${i}" ${c.count ? "" : "disabled"}>
+      <span class="m">${c.count ? (c.severe ? "✖" : "⚠") : "✓"}</span><span class="l">${esc(c.label)}</span><b>${c.count}</b></button>`).join("") +
+    s.conflicts.map((c) => `<div class="conf">${esc(c.ip)} → ${c.owners.map(esc).join(", ")}</div>`).join(""));
+  const mt = Math.max(1, ...s.by_type.map((t) => t.count));
+  h += sec("Asset", s.by_type.map((t) =>
+    `<button class="row" data-type="${t.key}" style="--c:var(--t-${t.key})" ${t.count ? "" : "disabled"}><span class="m">${esc(t.icon)}</span>
+      <span class="l">${esc(t.plural)}</span><span class="bar"><i style="width:${(100 * t.count / mt).toFixed(1)}%"></i></span><b>${t.count}</b></button>`).join(""));
+  const mn = Math.max(1, ...s.net.map((x) => x.n));
+  h += sec("Rete", s.net.map((x) =>
+    `<button class="row" data-net="${x.k}" style="--c:var(--t-rete)" ${x.n ? "" : "disabled"}><span class="m">◈</span><span class="l">${x.k}</span>
+      <span class="bar"><i style="width:${(100 * x.n / mn).toFixed(1)}%"></i></span><b>${x.n}</b></button>`).join(""));
+  h += sec("Servizi", s.services.map((x) =>
+    `<button class="row" data-svc="${esc(x.k)}" style="--c:var(--t-server)"><span class="m">▲</span><span class="l">${esc(x.k)}</span><b>${x.n}</b></button>`).join(""));
+  h += sec("Software", s.software.map((x) =>
+    `<button class="row" data-sw="${esc(x.k)}" style="--c:var(--t-software)"><span class="m">◇</span><span class="l">${esc(x.k)}</span>
+      <span class="vers ${x.versions.length > 1 ? "multi" : ""}">${x.versions.slice(0, 3).map((v) => `<code>${esc(v)}</code>`).join("")}${x.versions.length > 3 ? "…" : ""}</span><b>×${x.n}</b></button>`).join(""));
+  $("#p-dash").innerHTML = h;
+}
+$("#p-dash").addEventListener("click", (e) => {
+  const b = e.target.closest("button.row");
+  if (!b || b.disabled) return;
+  const d = b.dataset;
+  if (d.check) { const c = G.stats.checks[+d.check]; setMark(c.label, () => G.stats.checks[+d.check].ids.filter((id) => nodes.has(id))); }
+  else if (d.type) setMark(G.types[d.type].plural, byType(d.type));
+  else if (d.net) setMark(d.net, byField("rete", "tipo", d.net));
+  else if (d.svc) setMark("servizio " + d.svc, byField("server", "servizio", d.svc));
+  else if (d.sw) setMark(d.sw, byName("software", d.sw));
+});
+function renderLegend() {
+  $("#legend").innerHTML = Object.entries(G.types).map(([k, t]) =>
+    `<button data-type="${k}" style="--c:var(--t-${k})" title="Evidenzia: ${esc(t.plural)}"><span>${esc(t.icon)}</span>${k}</button>`).join("");
+}
+$("#legend").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b) setMark(G.types[b.dataset.type].plural, byType(b.dataset.type));
+});
+
+/* ---------------- terminale ---------------- */
+const term = $("#term"), tout = $("#tout"), tin = $("#tin");
+let hist = store.get("netgraph:hist", []), hi = hist.length, draft = "";
+const promptText = () => `${rootN ? rootN.name : "netgraph"}:${cwd}$`;
+function updatePrompt() {
+  $("#tprompt").textContent = promptText();
+  $("#tmini").textContent = "";
+}
+function tprint(html, cls) {
+  const d = document.createElement("div");
+  d.className = "tl " + (cls || "");
+  d.innerHTML = html;
+  tout.appendChild(d);
+  while (tout.childElementCount > 2000) tout.firstChild.remove();
+  tout.scrollTop = tout.scrollHeight;
+}
+function ansi(s) {
+  let out = "", st = {};
+  const re = /\x1b\[([0-9;]*)m/g;
+  let last = 0, m;
+  const flush = (txt) => {
+    if (!txt) return;
+    const cl = [];
+    if (st.b) cl.push("b"); if (st.d) cl.push("d"); if (st.i) cl.push("i"); if (st.v) cl.push("v");
+    if (st.fg) cl.push("c" + st.fg);
+    out += cl.length ? `<span class="${cl.join(" ")}">${esc(txt)}</span>` : esc(txt);
+  };
+  while ((m = re.exec(s))) {
+    flush(s.slice(last, m.index));
+    last = re.lastIndex;
+    for (const p of (m[1] || "0").split(";")) {
+      const k = +p;
+      if (k === 0) st = {}; else if (k === 1) st.b = 1; else if (k === 2) st.d = 1;
+      else if (k === 3) st.i = 1; else if (k === 7) st.v = 1; else if (k >= 30 && k <= 37) st.fg = k;
+    }
+  }
+  flush(s.slice(last));
+  return out;
+}
+function termCols() {
+  const cw = tw("MMMMMMMMMM", `12.5px ${MONO}`) / 10 || 7.5;
+  return clamp(Math.floor((tout.clientWidth - 28) / cw), 40, 300);
+}
+function insertCmd(text, placeholder) {
+  if (term.classList.contains("min")) toggleTerm();
+  tin.value = text;
+  tin.placeholder = placeholder || "help per i comandi";
+  tin.focus();
+  tin.setSelectionRange(text.length, text.length);
+}
+async function exec(raw) {
+  const line = raw.trim();
+  tprint(`<span class="pr">${esc(promptText())}</span> ${esc(raw)}`, "echo");
+  tin.placeholder = "help per i comandi";
+  if (!line) return;
+  if (hist[hist.length - 1] !== line) { hist.push(line); hist = hist.slice(-300); store.set("netgraph:hist", hist); }
+  hi = hist.length; draft = "";
+  const toks = line.split(/\s+/), cmd = toks[0];
+  if (cmd === "clear" || cmd === "cls") { tout.replaceChildren(); return; }
+  let send = line;
+  if (cmd === "rm" && !toks.some((t) => t === "-f" || t === "-rf")) {
+    const target = toks.slice(1).filter((t) => !t.startsWith("-")).join(" ");
+    if (target && !confirm(`Eliminare ${target}${toks.includes("-r") ? " e tutto il suo contenuto" : ""}?`)) {
+      tprint("annullato", "warn"); return;
+    }
+    send += " -f";
+  }
+  term.classList.add("busy");
+  const prev = cwd;
+  try {
+    const r = await api("/api/cmd", { line: send, cwd, cols: termCols() });
+    if (r.out) tprint(ansi(r.out.replace(/\n+$/, "")));
+    cwd = r.cwd;
+    updatePrompt();
+    if (String(r.version) !== String(version)) await refresh();
+    if (cwd !== prev) { const n = byPath.get(cwd); if (n) select(n.id, { center: true, setCwd: false }); }
+    else classes();
+  } catch (e) {
+    tprint("server non raggiungibile: netgraph è ancora in esecuzione?", "err");
+  } finally { term.classList.remove("busy"); }
+}
+function commonPrefix(a) {
+  let p = a[0] || "";
+  for (const s of a) while (!s.startsWith(p)) p = p.slice(0, -1);
+  return p;
+}
+async function complete() {
+  const pos = tin.selectionStart, before = tin.value.slice(0, pos), after = tin.value.slice(pos);
+  const text = before.match(/(\S*)$/)[1];
+  let r;
+  try { r = await api("/api/complete", { line: before, cwd }); } catch (e) { return; }
+  const items = r.items;
+  if (!items.length) return;
+  let ins = "";
+  if (items.length === 1) ins = items[0].t.slice(text.length) + (items[0].d ? "/" : " ");
+  else {
+    ins = commonPrefix(items.map((i) => i.t)).slice(text.length);
+    if (!ins) {
+      tprint(`<span class="pr">${esc(promptText())}</span> ${esc(tin.value)}`, "echo");
+      tprint(items.map((i) => `<span class="${i.d ? "c34 b" : ""}">${esc(i.t.split("/").pop())}${i.d ? "/" : ""}</span>`).join("   "), "dim");
+    }
+  }
+  if (ins) { tin.value = before + ins + after; const p = pos + ins.length; tin.setSelectionRange(p, p); }
+}
+tin.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); const v = tin.value; tin.value = ""; exec(v); }
+  else if (e.key === "Tab") { e.preventDefault(); complete(); }
+  else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (hi === hist.length) draft = tin.value;
+    if (hi > 0) { hi--; tin.value = hist[hi]; }
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (hi < hist.length) { hi++; tin.value = hi === hist.length ? draft : hist[hi]; }
+  } else if (e.key === "l" && e.ctrlKey) { e.preventDefault(); tout.replaceChildren(); }
+  else if (e.key === "c" && e.ctrlKey && tin.selectionStart === tin.selectionEnd) {
+    e.preventDefault();
+    tprint(`<span class="pr">${esc(promptText())}</span> ${esc(tin.value)}^C`, "echo");
+    tin.value = "";
+  }
+});
+tout.addEventListener("mouseup", () => { if (!String(getSelection())) tin.focus(); });
+function toggleTerm() {
+  const min = term.classList.toggle("min");
+  $("#tmin").textContent = min ? "▴" : "▾";
+  store.set("netgraph:termmin", min);
+  if (!min) tin.focus();
+}
+$("#tmin").onclick = toggleTerm;
+$("#tclear").onclick = () => { tout.replaceChildren(); tin.focus(); };
+if (store.get("netgraph:termmin", false)) { term.classList.add("min"); $("#tmin").textContent = "▴"; }
+const th = store.get("netgraph:th", null);
+if (th) document.body.style.setProperty("--th", th + "px");
+const grip = $("#grip");
+grip.addEventListener("pointerdown", (e) => {
+  grip.setPointerCapture(e.pointerId);
+  term.classList.remove("min");
+  const mv = (ev) => {
+    const h = clamp(window.innerHeight - ev.clientY, 110, window.innerHeight * 0.8);
+    document.body.style.setProperty("--th", h + "px");
+    store.set("netgraph:th", Math.round(h));
+  };
+  const up = () => { grip.removeEventListener("pointermove", mv); grip.removeEventListener("pointerup", up); };
+  grip.addEventListener("pointermove", mv);
+  grip.addEventListener("pointerup", up);
+});
+
+document.addEventListener("keydown", (e) => {
+  const typing = e.target.matches("input,textarea");
+  if (e.key === "`" && (e.ctrlKey || !typing)) { e.preventDefault(); toggleTerm(); return; }
+  if (typing) return;
+  if (e.key === "/") { e.preventDefault(); qIn.focus(); }
+  else if (e.key === "f" || e.key === "F") fitView();
+  else if (e.key === "+" || e.key === "=") zoomCenter(1.25);
+  else if (e.key === "-") zoomCenter(0.8);
+  else if (e.key === "Escape") { clearMark(); if (search.q) { qIn.value = ""; search.q = ""; runSearch(); render(); } }
+});
+
+/* ---------------- sincronizzazione col server ---------------- */
+function setLive(on) {
+  const l = $("#live");
+  l.classList.toggle("off", !on);
+  l.querySelector("span").textContent = on ? "live" : "offline";
+}
+async function doRefresh() {
+  const data = await api("/api/graph");
+  const first = !G;
+  G = data; version = data.version;
+  if (first) {
+    const saved = store.get(ckey(), null);
+    collapsed = new Set(saved || []);
+    renderLegend();
+  }
+  const fresh = ingest(data);
+  if (first && !store.get(ckey(), null) && nodes.size > 220) {
+    for (const n of nodes.values()) if (n.depth >= 2 && n.kids.length) collapsed.add(n.id);
+  }
+  fresh.forEach((id) => expandTo(nodes.get(id)));
+  if (fresh.length) saveCollapsed();
+  if (selected && !nodes.has(selected)) selected = null;
+  if (!byPath.has(cwd)) cwd = "/";
+  if (mark) { mark.ids = new Set(mark.fn()); if (!mark.ids.size) mark = null; showMarkbar(); }
+  if (search.q) runSearch();
+  $("#title").textContent = rootN.name;
+  $("#meta").textContent = `${data.file} · ${data.stats.total} nodi`;
+  document.title = `${rootN.name} · netgraph`;
+  updatePrompt();
+  render(!first);
+  if (first) fitView(false);
+  flash(fresh);
+  if (fresh.length === 1) { selected = fresh[0]; centerOn(nodes.get(fresh[0])); classes(); }
+  renderPanel();
+  renderDash();
+}
+let rf = null, rfAgain = false;
+function refresh() {
+  if (rf) { rfAgain = true; return rf; }
+  rf = (async () => {
+    try { do { rfAgain = false; await doRefresh(); } while (rfAgain); }
+    finally { rf = null; }
+  })();
+  return rf;
+}
+async function watch() {
+  for (;;) {
+    try {
+      const r = await api("/api/wait?v=" + encodeURIComponent(version));
+      setLive(true);
+      if (String(r.version) !== String(version)) await refresh();
+    } catch (e) { setLive(false); await sleep(2000); }
+  }
+}
+window.addEventListener("resize", () => { if (!vis.length) return; clearTimeout(window._rz); window._rz = setTimeout(() => centerOn(nodes.get(selected) || rootN), 200); });
+
+(async function boot() {
+  updatePrompt();
+  tprint("netgraph web — stessi comandi della shell ('help'). Qui i campi si passano come campo=valore, senza domande interattive.", "intro");
+  tprint("Clic su un nodo = cd lì · doppio clic = comprimi/espandi · Tab completa · ↑↓ cronologia · Ctrl+L pulisce · ` mostra/nasconde", "intro");
+  for (;;) {
+    try { await refresh(); setLive(true); break; } catch (e) { setLive(false); await sleep(1500); }
+  }
+  watch();
+  if (!term.classList.contains("min")) tin.focus();
+})();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Vista web: server
+# --------------------------------------------------------------------------- #
+class WebServer:
+    def __init__(self, root: Node, path: str, port: int):
+        self.root, self.path = root, path
+        self.token = secrets.token_urlsafe(18)
+        handler = self._handler()
+        last: OSError | None = None
+        for p in [port, *range(port + 1, port + 20), 0]:
+            try:
+                self.httpd = ThreadingHTTPServer(("127.0.0.1", p), handler)
+                break
+            except OSError as e:
+                last = e
+        else:
+            raise last  # type: ignore[misc]
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+        self.url = f"http://127.0.0.1:{self.port}/?k={self.token}"
+
+    # --- operazioni ---------------------------------------------------------
+    def graph(self) -> dict:
+        with HUB.hold(timeout=10):
+            return {"version": HUB.version, "file": os.path.basename(self.path),
+                    "tree": node_json(self.root), "stats": stats_json(self.root),
+                    "types": types_json()}
+
+    def run(self, body: dict) -> dict:
+        line = str(body.get("line", ""))[:4000]
+        try:
+            cols = int(body.get("cols", 120))
+        except (TypeError, ValueError):
+            cols = 120
+        buf = io.StringIO()
+        _tls.color, _tls.cols = True, max(40, min(cols, 300))
+        try:
+            sh = Shell(self.root, self.path, web=True, stdout=buf,
+                       start_path=str(body.get("cwd", "/")))
+            sh.onecmd(line)
+            return {"out": buf.getvalue(), "cwd": sh.cwd.path, "version": HUB.version}
+        finally:
+            _tls.color = _tls.cols = None
+
+    def complete(self, body: dict) -> dict:
+        line = str(body.get("line", ""))[:1000]
+        text = re.search(r"(\S*)$", line).group(1)  # type: ignore[union-attr]
+        beg = len(line) - len(text)
+        items: list[dict] = []
+        try:
+            with HUB.hold(timeout=3):
+                sh = Shell(self.root, self.path, web=True, stdout=io.StringIO())
+                try:
+                    sh.cwd = sh.resolve(str(body.get("cwd", "/")))
+                except ShellError:
+                    pass
+                if not line[:beg].strip():
+                    names = sorted({n[3:] for n in sh.get_names()
+                                    if n.startswith("do_") and n != "do_EOF"
+                                    and n[3:].startswith(text)})
+                    items = [{"t": n, "d": False} for n in names]
+                else:
+                    fn = getattr(sh, "complete_" + line.split()[0], None)
+                    for t in (fn(text, line, beg, len(line)) if fn else []):
+                        try:
+                            d = bool(sh.resolve(t).children) and fn != sh.complete_mk
+                        except ShellError:
+                            d = False
+                        items.append({"t": t, "d": d})
+        except Busy:
+            pass
+        return {"items": items[:200]}
+
+    # --- HTTP ---------------------------------------------------------------
+    def _handler(self) -> type:
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "netgraph"
+            sys_version = ""
+
+            def log_message(self, *args: object) -> None:   # niente rumore nella shell
+                pass
+
+            def _send(self, code: int, body: object, ctype: str = "application/json; charset=utf-8") -> None:
+                data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    if ctype.startswith("text/html"):
+                        self.send_header("Content-Security-Policy",
+                                         "default-src 'none'; script-src 'unsafe-inline'; "
+                                         "style-src 'unsafe-inline'; connect-src 'self'; "
+                                         "img-src 'self' data:; frame-ancestors 'none'")
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def _guard(self, need_token: bool = True) -> bool:
+                # Host fisso: blocca il DNS rebinding. Token: blocca altre pagine/utenti.
+                if self.headers.get("Host", "") not in srv.hosts:
+                    self._send(403, {"error": "host non ammesso"})
+                    return False
+                if need_token and not secrets.compare_digest(
+                        self.headers.get("X-Netgraph-Token", ""), srv.token):
+                    self._send(403, {"error": "token mancante o errato"})
+                    return False
+                return True
+
+            def do_GET(self) -> None:
+                u = urlparse(self.path)
+                if u.path == "/":
+                    if not self._guard(need_token=False):
+                        return
+                    k = parse_qs(u.query).get("k", [""])[0]
+                    if not secrets.compare_digest(k, srv.token):
+                        self._send(403, "Apri l'URL completo stampato da netgraph nel terminale.".encode(),
+                                   "text/plain; charset=utf-8")
+                        return
+                    self._send(200, PAGE.replace("__TOKEN__", srv.token).encode(),
+                               "text/html; charset=utf-8")
+                    return
+                if not self._guard():
+                    return
+                try:
+                    if u.path == "/api/graph":
+                        self._send(200, srv.graph())
+                    elif u.path == "/api/wait":
+                        seen = parse_qs(u.query).get("v", [""])[0]
+                        self._send(200, {"version": HUB.wait(seen, 25)})
+                    else:
+                        self._send(404, {"error": "non trovato"})
+                except Busy:
+                    self._send(503, {"error": "occupato"})
+
+            def do_POST(self) -> None:
+                if not self._guard():
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = -1
+                if not 0 <= n <= 65536:
+                    self._send(413, {"error": "richiesta troppo grande"})
+                    return
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError
+                except ValueError:
+                    self._send(400, {"error": "JSON non valido"})
+                    return
+                path = urlparse(self.path).path
+                if path == "/api/cmd":
+                    self._send(200, srv.run(body))
+                elif path == "/api/complete":
+                    self._send(200, srv.complete(body))
+                else:
+                    self._send(404, {"error": "non trovato"})
+
+        return Handler
+
+
+SERVER: WebServer | None = None
+
+
+def start_web(root: Node, path: str, port: int = DEFAULT_PORT,
+              open_browser: bool = True) -> WebServer:
+    global SERVER
+    if SERVER is None:
+        SERVER = WebServer(root, path, port)
+        threading.Thread(target=SERVER.httpd.serve_forever, name="netgraph-web",
+                         daemon=True).start()
+        if open_browser:
+            threading.Timer(0.3, webbrowser.open, (SERVER.url,)).start()
+    elif open_browser:
+        webbrowser.open(SERVER.url)
+    return SERVER
+
+
+# --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> None:
     global USE_COLOR
     ap = argparse.ArgumentParser(
@@ -1017,6 +2348,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--depth", "-d", type=int, help="profondità massima del grafo nel summary")
     ap.add_argument("--name", help="nome dell'infrastruttura (solo per un file nuovo)")
     ap.add_argument("--no-color", action="store_true", help="disattiva i colori ANSI")
+    ap.add_argument("--web", "-w", action="store_true", help=argparse.SUPPRESS)  # compatibilità
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT,
+                    help=f"porta del server web (default {DEFAULT_PORT}, se occupata usa la successiva)")
+    ap.add_argument("--no-browser", action="store_true",
+                    help="non apre il browser, stampa solo l'URL")
     args = ap.parse_args(argv)
     if args.no_color:
         USE_COLOR = False
@@ -1030,6 +2366,18 @@ def main(argv: list[str] | None = None) -> None:
         if not os.path.exists(args.file):
             sys.exit(f"{args.file} non esiste")
         print("\n".join(summary(root, args.file, args.depth)))
+        return
+
+    srv = start_web(root, args.file, args.port, open_browser=not args.no_browser)
+    print(c("vista web: ", "1;32") + srv.url, flush=True)
+    if not sys.stdin.isatty():
+        # avviato in background / senza terminale: solo server
+        print("server in esecuzione, Ctrl-C per terminare", flush=True)
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            print()
         return
 
     try:
