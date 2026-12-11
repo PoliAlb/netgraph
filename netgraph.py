@@ -4,19 +4,35 @@ netgraph.py — inventario dell'infrastruttura aziendale come grafo gerarchico,
 gestito da una shell in stile filesystem e salvato in XML.
 
 Uso:
-  netgraph.py --file grafo.xml                 vista web + shell di consultazione
+  netgraph.py --file grafo.xml                 vista web: stampa il link, Ctrl-C per fermare
   netgraph.py --file grafo.xml --port 9000 --no-browser
+  netgraph.py --file grafo.xml --shell         shell del grafo nel terminale
   netgraph.py --file grafo.xml --summary       dashboard + grafo completo
   netgraph.py --file grafo.xml --summary --depth 3 --no-color | less -R
+  echo 'mk Roma sede' | netgraph.py --file grafo.xml --shell     comandi da script
 
-All'avvio parte un server locale su 127.0.0.1 protetto da token (l'URL completo
-viene stampato nel terminale). La pagina mostra il grafo interattivo, i dettagli
-dei nodi, la dashboard e un terminale integrato: è l'UNICO punto da cui si
-modifica il grafo (mk, edit, rename, mv, rm).
+In entrambe le modalità il programma resta in primo piano nel terminale:
+- senza opzioni parte un server locale su 127.0.0.1 protetto da token e viene
+  stampato l'URL completo da aprire nel browser; Ctrl-C lo ferma;
+- con --shell si lavora sul grafo dalla riga di comando, con gli stessi comandi del
+  terminale web (lettura e scrittura), cronologia e completamento con Tab; 'exit' o
+  Ctrl-D esce. Non parte nessun server.
 
-La shell nel terminale è di sola lettura: i nodi si comportano come directory
-(`cd`, `ls`, `tree`, `show`, `find`, `summary`…) e riflette in tempo reale le
-modifiche fatte dal browser. `help` mostra i comandi, `web` riapre la pagina.
+Uno stesso file può essere aperto da un solo netgraph alla volta (lock in
+$XDG_RUNTIME_DIR, niente file accanto all'XML): un secondo avvio indica chi lo
+tiene aperto ed esce.
+
+La pagina mostra il grafo interattivo, i dettagli dei nodi, la dashboard e due
+terminali affiancati: a sinistra quello del grafo ('help' per i comandi), a destra
+un vero terminale (PTY) sulla macchina che esegue netgraph, con la shell dell'utente
+che l'ha avviato: vim, htop, ssh, sudo ecc. funzionano. La sessione sopravvive al
+ricaricamento della pagina ed è condivisa tra le schede (solo POSIX; --no-terminal
+la disattiva). Il server ascolta solo su 127.0.0.1 ed è protetto da token, ma non va
+mai esposto in rete.
+
+L'emulatore nel browser è xterm.js: al primo uso netgraph scarica i pacchetti npm
+@xterm/xterm 6.0.0 e @xterm/addon-fit 0.11.0 da registry.npmjs.org, ne verifica lo
+SHA-256 e li tiene in ~/.cache/netgraph/ (serve internet solo quella volta).
 
 Requisiti: Python >= 3.9, solo libreria standard.
 """
@@ -24,9 +40,11 @@ from __future__ import annotations
 
 import argparse
 import cmd
+import base64
 import contextlib
 import datetime as dt
 import io
+import hashlib
 import ipaddress
 import json
 import os
@@ -34,9 +52,14 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
+import struct
+import tarfile
 import sys
 import threading
 import time
+import traceback
+import urllib.request
 import uuid
 import webbrowser
 import xml.etree.ElementTree as ET
@@ -46,14 +69,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Iterator
 from urllib.parse import parse_qs, urlparse
 
+try:                                   # solo POSIX
+    import fcntl
+    import pty
+    import termios
+except ImportError:
+    fcntl = pty = termios = None  # type: ignore[assignment]
+
 try:
     import readline
-except ImportError:  # es. Windows senza pyreadline3
-    readline = None
+except ImportError:                    # es. Windows senza pyreadline3
+    readline = None  # type: ignore[assignment]
 
 FORMAT_VERSION = "1"
-HISTORY_FILE = os.path.expanduser("~/.netgraph_history")
 DEFAULT_PORT = 8765
+HISTORY_FILE = os.path.expanduser("~/.netgraph_history")
 
 # --------------------------------------------------------------------------- #
 # Colori / misure testo
@@ -137,6 +167,66 @@ def v_mac(s: str) -> str:
     return ":".join(h[i:i + 2] for i in range(0, 12, 2)).lower()
 
 
+def v_cap(s: str) -> str:
+    if not re.fullmatch(r"\d{5}", s.strip()):
+        raise ValueError("CAP: 5 cifre")
+    return s.strip()
+
+
+def v_prov(s: str) -> str:
+    if not re.fullmatch(r"[A-Za-z]{2}", s.strip()):
+        raise ValueError("provincia: sigla di 2 lettere (es. MI)")
+    return s.strip().upper()
+
+
+# protocolli senza cifratura (segnalati salvo tls=si, es. STARTTLS)
+CLEARTEXT = {"ftp", "telnet", "http", "http-alt", "pop3", "imap", "smtp", "ldap", "ldap-gc",
+             "snmp", "snmptrap", "tftp", "vnc", "mqtt", "netbios", "nfs", "redis", "memcached",
+             "docker", "sip", "rsync", "syslog", "amqp", "elasticsearch"}
+# servizi che non dovrebbero essere raggiungibili da internet
+SENSITIVE = {"telnet", "ftp", "tftp", "smb", "netbios", "msrpc", "rpcbind", "rdp", "vnc",
+             "snmp", "ldap", "ldap-gc", "nfs", "mysql", "postgresql", "mssql", "oracle", "redis",
+             "memcached", "mongodb", "elasticsearch", "docker", "winrm", "winrm-https",
+             "kubernetes-api", "proxmox", "zabbix-agent", "zabbix-trapper", "prometheus"}
+
+_PORT = re.compile(r"(?:(tcp|udp|sctp)[/:])?(\d{1,5})(?:-(\d{1,5}))?(?:[/:](tcp|udp|sctp))?")
+
+
+def v_portname(s: str) -> str:
+    """Nome canonico 'protocollo:porta' ('/' separa i percorsi, quindi non si può usare):
+    '443' → 'tcp:443', '53/udp' o 'udp/53' → 'udp:53', '8000-8010/TCP' → 'tcp:8000-8010'."""
+    m = _PORT.fullmatch(s.strip().lower())
+    if not m or (m.group(1) and m.group(4)):
+        raise ValueError(f"porta non valida: {s} (es. 443, 53/udp, tcp:8000-8010)")
+    lo = int(m.group(2))
+    hi = int(m.group(3)) if m.group(3) else lo
+    if not 1 <= lo <= hi <= 65535:
+        raise ValueError(f"porta fuori intervallo 1-65535: {s}")
+    proto = m.group(1) or m.group(4) or "tcp"
+    return f"{proto}:" + (f"{lo}-{hi}" if hi != lo else str(lo))
+
+
+def v_url(s: str) -> str:
+    s = s.strip()
+    if not re.fullmatch(r"https?://[^\s/]+(/\S*)?", s, re.I):
+        raise ValueError("URL non valido (http:// o https://)")
+    return s
+
+
+_SOCIAL = re.compile(r"([a-z0-9][a-z0-9.+-]*):@?([^\s/:@]+)")
+
+
+def v_socialname(s: str) -> str:
+    """'LinkedIn:@consorzio-metis' → 'linkedin:consorzio-metis' (piattaforma:account)."""
+    s = s.strip()
+    plat, sep, rest = s.partition(":")
+    m = _SOCIAL.fullmatch(plat.lower() + sep + rest)
+    if not m:
+        raise ValueError(f"nome non valido: {s} — usa piattaforma:account "
+                         "(es. linkedin:consorzio-metis, instagram:@metis)")
+    return f"{m.group(1)}:{m.group(2)}"
+
+
 _LABEL = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
 _FQDN = re.compile(rf"{_LABEL}(\.{_LABEL})+")
 
@@ -189,8 +279,17 @@ class NodeType:
 _P = {"private": True}
 
 TYPES: dict[str, NodeType] = {t.key: t for t in (
-    NodeType("gruppo", "Gruppo (sede, reparto, VLAN, rack…)", "Gruppi", "▣", "37",
+    NodeType("gruppo", "Gruppo (reparto, VLAN, rack…)", "Gruppi", "▣", "37",
              (Field("descrizione", "Descrizione"),), summary=("descrizione",)),
+    NodeType("sede", "Sede", "Sedi", "⌂", "37", (
+        Field("indirizzo", "Indirizzo"),
+        Field("cap", "CAP", validate=v_cap),
+        Field("citta", "Città"),
+        Field("provincia", "Provincia", validate=v_prov),
+        Field("referente", "Referente"),
+        Field("telefono", "Telefono"),
+        Field("descrizione", "Descrizione"),
+    ), name_hint="nome sede (es. Milano)", summary=("citta", "provincia")),
     NodeType("dipendente", "Dipendente", "Dipendenti", "●", "33", (
         Field("nome", "Nome", True, **_P),
         Field("cognome", "Cognome", True, **_P),
@@ -244,9 +343,30 @@ TYPES: dict[str, NodeType] = {t.key: t for t in (
         Field("registrar", "Registrar / DNS provider"),
         Field("scadenza", "Scadenza", validate=v_date),
     ), name_hint="fqdn (es. corp.metis.it)"),
+    NodeType("porta", "Porta in ascolto (sotto un IP)", "Porte", "⊙", "33", (
+        Field("servizio", "Servizio / protocollo applicativo"),
+        Field("applicazione", "Applicazione (es. nginx, OpenSSH)"),
+        Field("versione", "Versione"),
+        Field("esposizione", "Esposizione", choices=("interna", "dmz", "internet")),
+        Field("tls", "Cifrato (TLS/STARTTLS)", choices=("si", "no")),
+        Field("verificata", "Ultima verifica", validate=v_date),
+        Field("note", "Note"),
+    ), name_hint="porta[/protocollo] → tcp:443 (es. 443, 53/udp, 8000-8010)"),
+    NodeType("social", "Profilo social aziendale", "Social", "✦", "35", (
+        Field("url", "URL del profilo", validate=v_url),
+        Field("stato", "Stato", choices=("attivo", "dormiente", "dismesso")),
+        Field("responsabile", "Responsabile / gestore"),
+        Field("email_account", "Email di accesso", validate=v_email),
+        Field("mfa", "MFA attiva", choices=("si", "no")),
+        Field("recupero", "Recupero account (email/telefono)"),
+        Field("verificata", "Ultima verifica", validate=v_date),
+        Field("note", "Note"),
+    ), name_hint="piattaforma:account (es. linkedin:consorzio-metis) — niente password"),
 )}
 
 NETWORK_KINDS = ("router", "switch", "ap")
+CONTAINERS = ("root", "gruppo", "sede")
+NO_TWINS = (*CONTAINERS, "porta")          # niente "presente anche in" (tcp:443 è ovunque)
 HOSTLIKE = ("host", "server", "rete")
 
 # etichette degli archi padre → figlio
@@ -260,6 +380,9 @@ EDGES = {
     ("dominio", "dominio"): "sub", ("dominio", "ip"): "A", ("dominio", "*"): "A",
     ("ip", "dominio"): "PTR", ("ip", "*"): "usato da",
     ("software", "*"): "dipende",
+    ("ip", "porta"): "apre", ("host", "porta"): "apre", ("server", "porta"): "apre",
+    ("rete", "porta"): "apre",
+    ("dipendente", "social"): "gestisce",
 }
 
 
@@ -404,9 +527,7 @@ def save(root: Node, path: str) -> None:
     tmp = f"{path}.tmp"
     tree.write(tmp, encoding="utf-8", xml_declaration=True)
     os.chmod(tmp, 0o600)                     # contiene dati personali
-    if os.path.exists(path):
-        shutil.copy2(path, f"{path}.bak")
-    os.replace(tmp, path)                    # scrittura atomica
+    os.replace(tmp, path)                    # scrittura atomica: il file è sempre integro
 
 
 # --------------------------------------------------------------------------- #
@@ -427,6 +548,18 @@ def short_info(n: Node) -> str:
         return s
     if n.type == "software":
         return a.get("versione", "")
+    if n.type == "social":
+        st = a.get("stato", "")
+        if st == "dismesso":
+            return st
+        mfa = {"si": "mfa", "no": "senza mfa"}.get(a.get("mfa", ""), "mfa ?")
+        return " · ".join(x for x in (st, mfa, a.get("responsabile", "")) if x)
+    if n.type == "porta":
+        app = " ".join(x for x in (a.get("applicazione", ""), a.get("versione", "")) if x)
+        parts = [a.get("servizio", "?"), f"({app})" if app else "",
+                 "tls" if a.get("tls") == "si" else "",
+                 f"[{a['esposizione']}]" if a.get("esposizione") else ""]
+        return " ".join(x for x in parts if x)
     t = TYPES.get(n.type)
     if not t:
         return ""
@@ -483,7 +616,7 @@ def render_ego(node: Node, depth: int = 2) -> list[str]:
         out += focus
 
     # stesso oggetto presente altrove nel grafo (es. IP sotto host e sotto dominio)
-    if node.type not in ("root", "gruppo"):
+    if node.type not in NO_TWINS:
         refs = [n for n in node.root().walk()
                 if n is not node and n.type == node.type and n.name == node.name]
         if refs:
@@ -548,6 +681,20 @@ def analyze(root: Node) -> dict:
         "emp_no_asset": [n for n in nodes if n.type == "dipendente" and not n.children],
         "sw_multi": [k for k, v in sw.items() if len(set(v)) > 1],
         "expiring": expiring,
+        "ports": Counter(n.attrs.get("servizio") or "?" for n in nodes if n.type == "porta"),
+        "ports_ext": Counter(n.attrs.get("servizio") or "?" for n in nodes
+                             if n.type == "porta" and n.attrs.get("esposizione") == "internet"),
+        "port_exposed": [n for n in nodes if n.type == "porta"
+                         and n.attrs.get("esposizione") == "internet"
+                         and n.attrs.get("servizio") in SENSITIVE],
+        "social_nomfa": [n for n in nodes if n.type == "social"
+                         and n.attrs.get("stato") != "dismesso" and n.attrs.get("mfa") != "si"],
+        "social_noowner": [n for n in nodes if n.type == "social"
+                           and n.attrs.get("stato") != "dismesso"
+                           and not n.attrs.get("responsabile")
+                           and not nearest(n, ("dipendente",))],
+        "port_clear": [n for n in nodes if n.type == "porta"
+                       and n.attrs.get("servizio") in CLEARTEXT and n.attrs.get("tls") != "si"],
     }
 
 
@@ -581,9 +728,16 @@ def panels(st: dict) -> list[tuple[str, list[str]]]:
         chk("Host non assegnati", len(st["host_unassigned"])),
         chk("Dipendenti senza asset", len(st["emp_no_asset"])),
         chk("Software multi-versione", len(st["sw_multi"])),
+        chk("Sensibili su internet", len(st["port_exposed"]), True),
+        chk("Protocolli in chiaro", len(st["port_clear"])),
+        chk("Social senza MFA", len(st["social_nomfa"]), True),
+        chk("Social senza responsabile", len(st["social_noowner"])),
     ]
+    porte = [f"{name[:16]:<16}{n:>4}" + (c(f"  {st['ports_ext'][name]} ext", "33")
+                                          if st["ports_ext"].get(name) else "")
+             for name, n in st["ports"].most_common(6)]
     return [("Asset", asset), ("Rete", rete), ("Servizi", servizi),
-            ("Software", software), ("Controlli", controlli)]
+            ("Software", software), ("Porte", porte), ("Controlli", controlli)]
 
 
 def grid(items: list[tuple[str, list[str]]], total_width: int, bw: int = 40) -> list[str]:
@@ -654,9 +808,47 @@ def normalize_name(type_key: str, name: str, kv: dict[str, str]) -> str:
             kv.setdefault("prefisso", pfx)
     elif type_key == "dominio":
         name = v_fqdn(name)
+    elif type_key == "porta":
+        name = v_portname(name)
+    elif type_key == "social":
+        name = v_socialname(name)
     if not name or name in (".", "..") or "/" in name:
         raise ShellError(f"nome non valido: '{name}'")
     return name
+
+
+def split_chain(line: str) -> list[tuple[str, str]]:
+    """Divide una riga in comandi separati da ;, && e || fuori dalle virgolette.
+    Restituisce [(operatore_precedente, comando)], col primo operatore vuoto.
+    Stesse regole di splitChain() nella pagina: tenerle allineate."""
+    out: list[tuple[str, str]] = []
+    cur: list[str] = []
+    op, q, i = "", None, 0
+    while i < len(line):
+        ch = line[i]
+        if q:
+            cur.append(ch)
+            if ch == q:
+                q = None
+            elif ch == "\\" and q == '"' and i + 1 < len(line):
+                i += 1
+                cur.append(line[i])
+        elif ch in "'\"":
+            q = ch
+            cur.append(ch)
+        elif ch == "\\" and i + 1 < len(line):
+            cur.append(line[i:i + 2])
+            i += 1
+        elif ch == ";" or line.startswith(("&&", "||"), i):
+            out.append((op, "".join(cur)))
+            op = ";" if ch == ";" else line[i:i + 2]
+            cur = []
+            i += len(op) - 1
+        else:
+            cur.append(ch)
+        i += 1
+    out.append((op, "".join(cur)))
+    return out
 
 
 def split_args(tokens: list[str]) -> tuple[list[str], dict[str, str]]:
@@ -670,81 +862,72 @@ def split_args(tokens: list[str]) -> tuple[list[str], dict[str, str]]:
     return pos, kv
 
 
-WRITE_CMDS = {"mk", "add", "mkdir", "touch", "edit", "rename", "mv", "rm", "save"}
+HELP_GROUPS = (
+    ("Navigazione", ("ls", "cd", "pwd", "tree", "ego", "find")),
+    ("Consultazione", ("show", "types", "summary")),
+    ("Modifica", ("mk", "porte", "edit", "rename", "mv", "chtype", "rm", "save")),
+)
 
 
 class Shell(cmd.Cmd):
-    """Shell sul grafo. web=True: terminale della pagina (può modificare, scrive su `stdout`).
-    web=False: shell nel terminale, di sola lettura."""
+    """Shell sul grafo usata dal terminale della pagina web: esegue un comando per
+    richiesta e scrive l'output su `stdout`."""
 
-    def __init__(self, root: Node, path: str, web: bool = False,
+    def __init__(self, root: Node, path: str,
                  stdout: io.TextIOBase | None = None, start_path: str | None = None):
         super().__init__(stdout=stdout)
         self.root, self.path, self.cwd = root, path, root
-        self.web = web
         self.start_path = start_path
-        self.interactive = not web and sys.stdin.isatty()
-        new = "nuovo file" if not os.path.exists(path) else f"{root.descendants_count()} nodi"
-        self.intro = (c(f"netgraph — {path} ({new}) — sola lettura", "1")
-                      + c("\nLe modifiche si fanno dal terminale nella pagina web. "
-                          "'help' per i comandi, Tab completa i percorsi, 'web' riapre la pagina.",
-                          "2"))
+        self.want_exit = False      # solo shell da terminale: exit / Ctrl-D
 
-    def out(self, *parts: object) -> None:
-        print(*parts, file=self.stdout)
+    def out(self, *parts: object, end: str = "\n") -> None:
+        print(*parts, file=self.stdout, end=end)
 
     # --- infrastruttura cmd ------------------------------------------------
-    @property
-    def prompt(self) -> str:  # type: ignore[override]
-        p = f"{self.root.name}:{self.cwd.path}"
-        if USE_COLOR and readline and self.interactive:
-            return f"\001\x1b[1;34m\002{p}\001\x1b[0m\002$ "
-        return f"{p}$ "
-
-    def preloop(self) -> None:
-        if readline:
-            readline.set_completer_delims(" \t\n")
-            try:
-                readline.read_history_file(HISTORY_FILE)
-            except OSError:
-                pass
-
-    def postloop(self) -> None:
-        if readline:
-            try:
-                readline.set_history_length(2000)
-                readline.write_history_file(HISTORY_FILE)
-            except OSError:
-                pass
-
     def onecmd(self, line: str) -> bool:
+        """Esegue una riga, anche con più comandi concatenati (;  &&  ||) come in bash.
+        Tutta la riga gira con il grafo bloccato, senza modifiche altrui nel mezzo."""
+        self.ok = False
         try:
-            with HUB.hold(timeout=5 if self.web else -1):
+            with HUB.hold(timeout=5):
                 if self.start_path is not None:
                     try:
                         self.cwd = self.resolve(self.start_path)
                     except ShellError:
                         self.cwd = self.root
                     self.start_path = None
-                if self.cwd.root() is not self.root:   # eliminato dal browser
+                if self.cwd.root() is not self.root:   # eliminato nel frattempo
                     self.cwd = self.root
-                cmd_name = self.parseline(line)[0]
-                if not self.web and cmd_name in WRITE_CMDS:
-                    url = f": {SERVER.url}" if SERVER else ""
-                    raise ShellError(f"'{cmd_name}' non disponibile: il terminale è di sola "
-                                     f"lettura, le modifiche si fanno dalla pagina web{url}")
-                return super().onecmd(line)
+                ok = True
+                for op, part in split_chain(line):
+                    if (op == "&&" and not ok) or (op == "||" and ok):
+                        continue                      # saltato: lo stato resta quello di prima
+                    ok = self._run1(part)
+                self.ok = ok
         except Busy:
             self.out(c("il grafo è occupato, riprova", "33"))
+        return self.want_exit
+
+    def _run1(self, line: str) -> bool:
+        """Esegue un singolo comando; True se è andato a buon fine."""
+        if not line.strip():
+            return True
+        try:
+            if super().onecmd(line):
+                self.want_exit = True
+            return True
         except (ShellError, ValueError) as e:
             self.out(c(f"errore: {e}", "31"))
+        except Exception as e:                      # bug: non far cadere la richiesta
+            traceback.print_exc()                   # a video, nel terminale di netgraph
+            self.out(c(f"errore interno: {e!r}", "31"))
         return False
 
     def emptyline(self) -> bool:
         return False
 
     def default(self, line: str) -> None:
-        self.out(c(f"comando sconosciuto: {line.split()[0]} — 'help' per l'elenco", "31"))
+        raise ShellError(f"comando sconosciuto: {line.split()[0]} — 'help' per l'elenco")
 
     # --- helper -------------------------------------------------------------
     def resolve(self, p: str | None) -> Node:
@@ -770,10 +953,13 @@ class Shell(cmd.Cmd):
     def fill(self, t: NodeType, kv: dict[str, str],
              current: dict[str, str] | None) -> dict[str, str]:
         known = {f.key for f in t.fields}
+        attrs = dict(current or {})
+        # 'campo=' vuoto su un campo fuori schema già presente lo elimina
+        for k in [k for k in kv if k not in known and not kv[k].strip() and k in attrs]:
+            del attrs[k], kv[k]
         if unknown := set(kv) - known:
             raise ShellError(f"campi non previsti per '{t.key}': {', '.join(sorted(unknown))}"
                              f" (validi: {', '.join(f.key for f in t.fields)})")
-        attrs = dict(current or {})
         for f in t.fields:
             if f.key in kv:
                 try:
@@ -818,12 +1004,14 @@ class Shell(cmd.Cmd):
     # --- comandi: creazione / modifica --------------------------------------
     def do_mk(self, line: str) -> None:
         """mk <nome> <tipo> [campo=valore ...] — crea un figlio del nodo selezionato.
-        Tipi: gruppo dipendente host server software rete ip dominio
+        Tipi: sede gruppo dipendente host server software rete ip dominio porta social
         (scorciatoie: router, switch, ap). 'types' elenca i campi di ogni tipo.
-        Es.: mk m.rossi dipendente nome=Mario cognome=Rossi
+        Es.: mk Milano sede indirizzo="Via Roma 1" cap=20121 citta=Milano provincia=MI
+             mk m.rossi dipendente nome=Mario cognome=Rossi
              mk SW-CORE-01 switch modello=C9300
              mk 10.0.10.14/24 ip assegnazione=statico
-             mk web01 server servizio=nginx porta=443"""
+             mk web01 server servizio=nginx porta=443
+             mk linkedin:consorzio-metis social mfa=si responsabile="M. Rossi" """
         pos, kv = split_args(shlex.split(line))
         if len(pos) < 2:
             raise ShellError(f"uso: mk <nome> <tipo> [campo=valore …] — "
@@ -843,8 +1031,50 @@ class Shell(cmd.Cmd):
 
     do_add = do_mkdir = do_touch = do_mk
 
+    def do_porte(self, line: str) -> None:
+        """porte [percorso] <porta> [<porta> ...] [campo=valore ...] — documenta più porte in una volta.
+        Il percorso (di solito un IP) si può omettere: vale il nodo selezionato.
+        Porta: 443 (tcp), 53/udp, udp/53, 8000-8010; il nodo si chiama tcp:443, udp:53 …
+        I campi indicati (servizio=, esposizione= …) valgono per tutte; le porte già presenti
+        sono saltate.
+        Es.: porte 10.0.10.14 22 servizio=ssh esposizione=interna verificata=2026-12-11
+             porte . 53 53/udp servizio=dns
+             porte /DMZ/web01/203.0.113.10 443 tls=si applicazione=nginx esposizione=internet"""
+        pos, kv = split_args(shlex.split(line))
+        parent = self.cwd
+        if pos and not _PORT.fullmatch(pos[0].lower()):
+            parent = self.resolve(pos.pop(0))
+        if not pos:
+            raise ShellError("uso: porte [percorso] <porta> [<porta> …] [campo=valore …]")
+        t = TYPES["porta"]
+        new: list[Node] = []
+        skipped: list[str] = []
+        for p in pos:                       # prima valida tutto, poi aggiunge: tutto o niente
+            kvp = dict(kv)
+            name = normalize_name("porta", p, kvp)
+            if parent.child(name) or any(n.name == name for n in new):
+                skipped.append(name)
+                continue
+            new.append(Node(name, "porta", self.fill(t, kvp, None)))
+        for n in new:
+            parent.add(n)
+        if new:
+            self.commit()
+        for n in new:
+            self.out(c("✓ ", "32") + label(n))
+        if skipped:
+            self.out(c(f"già presenti, saltate: {', '.join(skipped)}", "33"))
+        self.out(c(f"{len(new)} porte aggiunte in {parent.path}", "2"))
+        if parent.type not in ("ip", "host", "server", "rete"):
+            self.out(c(f"nota: '{parent.name}' è di tipo {parent.type}; di solito le porte "
+                       "stanno sotto un ip", "33"))
+
     def do_edit(self, line: str) -> None:
-        """edit [percorso] campo=valore ... — modifica i campi di un nodo ('campo=' lo svuota)."""
+        """edit [percorso] campo=valore ... — modifica i campi di un nodo ('campo=' lo svuota).
+        Senza percorso agisce sul nodo selezionato. 'types' elenca i campi di ogni tipo.
+        Es.: edit web01 versione=1.27
+             edit /Domini/metis.it scadenza=2027-03-15 registrar=Aruba
+             edit . descrizione="Sede principale" """
         pos, kv = split_args(shlex.split(line))
         node = self.resolve(pos[0] if pos else None)
         if node.type == "root":
@@ -879,7 +1109,10 @@ class Shell(cmd.Cmd):
         self.out(c("✓ rinominato ", "32") + node.path)
 
     def do_mv(self, line: str) -> None:
-        """mv <percorso> <nuovo_padre> — sposta un nodo (con tutto il sottoalbero)."""
+        """mv <percorso> <nuovo_padre> — sposta un nodo (con tutto il sottoalbero) sotto un altro.
+        Il secondo argomento è il padre di destinazione, non un nuovo nome (per quello: rename).
+        Es.: mv /Domini/metis.it /Sede-Milano/web01
+             mv web01/www.metis.it ../Domini"""
         pos = shlex.split(line)
         if len(pos) != 2:
             raise ShellError("uso: mv <percorso> <nuovo_padre>")
@@ -894,6 +1127,36 @@ class Shell(cmd.Cmd):
         dst.add(src)
         self.commit()
         self.out(c("✓ spostato ", "32") + src.path)
+
+    def do_chtype(self, line: str) -> None:
+        """chtype <percorso> <tipo> [campo=valore ...] — cambia il tipo di un nodo (es. gruppo → sede).
+        Figli, id e data di creazione restano invariati; i campi che il nuovo tipo non prevede
+        restano come 'fuori schema' (visibili con show, eliminabili con edit campo=).
+        Es.: chtype /Sede-Milano sede citta=Milano provincia=MI"""
+        pos, kv = split_args(shlex.split(line))
+        if len(pos) != 2:
+            raise ShellError("uso: chtype <percorso> <tipo> [campo=valore …]")
+        node = self.resolve(pos[0])
+        if node.type == "root":
+            raise ShellError("la radice non ha tipo")
+        type_key, preset = resolve_type(pos[1])
+        for k, v in preset.items():
+            kv.setdefault(k, v)
+        if type_key == node.type and not kv:
+            raise ShellError(f"'{node.name}' è già di tipo {type_key}")
+        name = normalize_name(type_key, node.name, kv)
+        if node.parent and node.parent.child(name) not in (None, node):
+            raise ShellError(f"esiste già '{name}' in {node.parent.path}")
+        t = TYPES[type_key]
+        known = {f.key for f in t.fields}
+        attrs = self.fill(t, kv, node.attrs)
+        old = node.type
+        node.type, node.name, node.attrs = type_key, name, attrs
+        self.commit()
+        self.out(c(f"✓ {old} → {type_key} ", "32") + label(node))
+        extra = sorted(set(attrs) - known)
+        if extra:
+            self.out(c(f"  campi fuori schema mantenuti: {', '.join(extra)}", "2"))
 
     def do_rm(self, line: str) -> None:
         """rm [-r] <percorso> — elimina un nodo; -r per nodi con figli (la pagina chiede conferma)."""
@@ -916,25 +1179,26 @@ class Shell(cmd.Cmd):
 
     # --- comandi: visualizzazione -------------------------------------------
     def do_show(self, line: str) -> None:
-        """show [percorso] — tutti i dettagli del nodo, inclusi i dati anagrafici riservati."""
+        """show [percorso] — campi del nodo (anche vuoti e riservati) e metadati. Alias: cat, info."""
         pos = shlex.split(line)
         node = self.resolve(pos[0] if pos else None)
         self.out(label(node))
         meta = [("percorso", node.path), ("id", node.id), ("tipo", node.type),
                 ("creato", node.created), ("discendenti", str(node.descendants_count()))]
-        for k, v in meta:
-            self.out(f"  {c(f'{k:<24}', '2')}{v}")
         t = TYPES.get(node.type)
         fields = list(t.fields) if t else []
+        w = max([24] + [len(f.label) + 2 for f in fields] + [len(k) + 2 for k in node.attrs])
+        for k, v in meta:
+            self.out(f"  {c(f'{k:<{w}}', '2')}{v}")
         if fields:
             self.out(c("  " + "─" * 40, "2"))
         for f in fields:
             v = node.attrs.get(f.key, "")
             tag = c(" (riservato)", "2;33") if f.private else ""
-            self.out(f"  {f.label:<24}{v or c('—', '2')}{tag if v else ''}")
+            self.out(f"  {f.label:<{w}}{v or c('—', '2')}{tag if v else ''}")
         for k, v in node.attrs.items():
             if k not in {f.key for f in fields}:
-                self.out(f"  {k:<24}{v} " + c("(campo non da schema)", "2"))
+                self.out(f"  {k:<{w}}{v} " + c("(campo non da schema)", "2"))
 
     do_cat = do_info = do_show
 
@@ -959,7 +1223,10 @@ class Shell(cmd.Cmd):
         depth = 2
         if "-d" in tokens:
             i = tokens.index("-d")
-            depth = int(tokens[i + 1])
+            try:
+                depth = int(tokens[i + 1])
+            except (IndexError, ValueError):
+                raise ShellError("uso: ego [percorso] [-d N]") from None
             del tokens[i:i + 2]
         self.out("\n".join(render_ego(self.resolve(tokens[0] if tokens else None), depth)))
 
@@ -1003,53 +1270,30 @@ class Shell(cmd.Cmd):
                 self.out(f"    {f.key:<17}{c(', '.join(extra), '2')}")
 
     # --- comandi: sessione --------------------------------------------------
+    def do_clear(self, line: str) -> None:
+        """clear — pulisce il terminale (anche cls, Ctrl+L)."""
+        self.out("\x1bc", end="")
+
+    do_cls = do_clear
+
     def do_save(self, line: str) -> None:
         """save — salva subito (il salvataggio è comunque automatico a ogni modifica)."""
         self.commit()
         self.out(c(f"✓ salvato in {self.path}", "32"))
-
-    def do_web(self, line: str) -> None:
-        """web — riapre la pagina nel browser e ne stampa l'URL."""
-        if self.web:
-            self.out(c("sei già nella vista web", "2"))
-            return
-        srv = start_web(self.root, self.path, open_browser=True)
-        self.out(c("vista web: ", "1;32") + srv.url)
-
-    def do_exit(self, line: str) -> bool:
-        """exit — esce (anche quit o Ctrl-D)."""
-        if self.web:
-            self.out(c("nel browser non c'è niente da chiudere: per fermare il server esci "
-                       "dalla shell nel terminale", "2"))
-            return False
-        return True
-
-    do_quit = do_exit
-
-    def do_EOF(self, line: str) -> bool:
-        self.out()
-        return not self.web
 
     def do_help(self, arg: str) -> None:
         if arg:
             fn = getattr(self, f"do_{arg}", None)
             self.out(fn.__doc__ if fn and fn.__doc__ else f"nessun aiuto per '{arg}'")
             return
-        seen = set()
-        for name in self.get_names():
-            if not name.startswith("do_") or name == "do_EOF":
-                continue
-            if not self.web and name[3:] in WRITE_CMDS:
-                continue
-            fn = getattr(self, name)
-            if fn in seen or not fn.__doc__:
-                continue
-            seen.add(fn)
-            self.out("  " + fn.__doc__.splitlines()[0])
-        self.out(c("  help <comando> per i dettagli", "2"))
-        if not self.web:
-            self.out(c("  sola lettura: mk/edit/rename/mv/rm si usano dal terminale nella pagina web",
-                       "2"))
+        for title, names in HELP_GROUPS:
+            self.out(c(title, "1"))
+            for name in names:
+                self.out("  " + getattr(self, f"do_{name}").__doc__.splitlines()[0])
+        self.out(c("Concatenazione: a ; b  (sempre)  ·  a && b  (se a riesce)  ·  a || b  (se a fallisce)",
+                   "2"))
+        self.out(c("help <comando> per dettagli ed esempi · clear pulisce il terminale"
+                   + (" · exit o Ctrl-D esce" if hasattr(self, "do_exit") else ""), "2"))
 
     # --- completamento ------------------------------------------------------
     def _complete_path(self, text: str, line: str, begidx: int, endidx: int) -> list[str]:
@@ -1066,7 +1310,13 @@ class Shell(cmd.Cmd):
 
     complete_cd = complete_ls = complete_show = complete_cat = complete_info = _complete_path
     complete_edit = complete_rename = complete_mv = complete_rm = _complete_path
-    complete_tree = complete_ego = _complete_path
+    complete_tree = complete_ego = complete_porte = _complete_path
+
+    def complete_chtype(self, text: str, line: str, begidx: int, endidx: int) -> list[str]:
+        pos = [t for t in line[:begidx].split()[1:] if "=" not in t]
+        if len(pos) == 1:
+            return [k for k in (*TYPES, *NETWORK_KINDS) if k.startswith(text)]
+        return self._complete_path(text, line, begidx, endidx) if not pos else []
 
     def complete_mk(self, text: str, line: str, begidx: int, endidx: int) -> list[str]:
         pos = [t for t in line[:begidx].split()[1:] if t != "-q" and "=" not in t]
@@ -1075,6 +1325,52 @@ class Shell(cmd.Cmd):
         return []
 
     complete_add = complete_mkdir = complete_touch = complete_mk
+
+
+class CliShell(Shell):
+    """Shell del grafo nel terminale (--shell). Con input da pipe esegue i comandi
+    senza prompt né intro, così si può usare da script."""
+
+    def __init__(self, root: Node, path: str):
+        super().__init__(root, path)
+        self.interactive = sys.stdin.isatty()
+        self.use_rawinput = self.interactive
+        new = "nuovo file" if not os.path.exists(path) else f"{root.descendants_count()} nodi"
+        self.intro = (c(f"netgraph — {path} ({new})", "1") + "\n"
+                      + c("'help' per i comandi · Tab completa · exit o Ctrl-D esce", "2")
+                      ) if self.interactive else None
+
+    @property
+    def prompt(self) -> str:  # type: ignore[override]
+        if not self.interactive:
+            return ""
+        p = f"{self.root.name}:{self.cwd.path}"
+        if color_on() and readline:
+            return f"\001\x1b[1;34m\002{p}\001\x1b[0m\002$ "
+        return f"{p}$ "
+
+    def preloop(self) -> None:
+        if readline and self.interactive:
+            readline.set_completer_delims(" \t\n;&|")
+            with contextlib.suppress(OSError):
+                readline.read_history_file(HISTORY_FILE)
+
+    def postloop(self) -> None:
+        if readline and self.interactive:
+            with contextlib.suppress(OSError):
+                readline.set_history_length(2000)
+                readline.write_history_file(HISTORY_FILE)
+
+    def do_exit(self, line: str) -> bool:
+        """exit — esce dalla shell (anche quit o Ctrl-D)."""
+        return True
+
+    do_quit = do_exit
+
+    def do_EOF(self, line: str) -> bool:
+        if self.interactive:
+            self.out()
+        return True
 
 
 # --------------------------------------------------------------------------- #
@@ -1113,6 +1409,10 @@ def stats_json(root: Node) -> dict:
         ("Dipendenti senza asset", False, len(st["emp_no_asset"]), ids(st["emp_no_asset"])),
         ("Software multi-versione", False, len(st["sw_multi"]),
          [n.id for n in st["nodes"] if n.type == "software" and n.name in st["sw_multi"]]),
+        ("Sensibili su internet", True, len(st["port_exposed"]), ids(st["port_exposed"])),
+        ("Protocolli in chiaro", False, len(st["port_clear"]), ids(st["port_clear"])),
+        ("Social senza MFA", True, len(st["social_nomfa"]), ids(st["social_nomfa"])),
+        ("Social senza responsabile", False, len(st["social_noowner"]), ids(st["social_noowner"])),
     ]
     return {
         "total": len(st["nodes"]),
@@ -1122,6 +1422,8 @@ def stats_json(root: Node) -> dict:
         "services": [{"k": k, "n": v} for k, v in st["services"].most_common(8)],
         "software": [{"k": k, "n": len(v), "versions": sorted(set(v))}
                      for k, v in sorted(st["software"].items(), key=lambda kv: -len(kv[1]))[:8]],
+        "ports": [{"k": k, "n": v, "ext": st["ports_ext"].get(k, 0)}
+                  for k, v in st["ports"].most_common(10)],
         "checks": [{"label": a, "severe": b, "count": cnt, "ids": i}
                    for a, b, cnt, i in checks],
         "conflicts": [{"ip": ip, "owners": [o.path for o in owners]}
@@ -1152,7 +1454,7 @@ PAGE = r"""<!doctype html>
   --bg:#f3f5fa; --bg2:#e8ecf5; --panel:#ffffff; --line:#dce2ee; --fg:#17203a; --mut:#65708f;
   --card:#ffffff; --card-b:#d2d9e8; --acc:#4f6bed; --link:#b3bdd4; --xlink:#9333ea;
   --warn:#e11d48; --ok:#16a34a; --amber:#d97706; --dot:#d6dceb; --shadow:0 1px 2px rgba(20,30,60,.08);
-  --t-root:#17203a; --t-gruppo:#64748b; --t-dipendente:#d97706; --t-host:#2563eb; --t-server:#9333ea;
+  --t-root:#17203a; --t-gruppo:#64748b; --t-sede:#0369a1; --t-porta:#ca8a04; --t-social:#c026d3; --t-dipendente:#d97706; --t-host:#2563eb; --t-server:#9333ea;
   --t-software:#16a34a; --t-rete:#db2777; --t-ip:#0d9488; --t-dominio:#e11d48;
   --th:260px; color-scheme:light;
 }
@@ -1161,7 +1463,7 @@ PAGE = r"""<!doctype html>
     --bg:#0a0f1e; --bg2:#121a31; --panel:#0e1528; --line:#1c2540; --fg:#e3e8fa; --mut:#8691b5;
     --card:#121a32; --card-b:#25304f; --acc:#7c96ff; --link:#313e68; --xlink:#c084fc;
     --warn:#fb7185; --ok:#4ade80; --amber:#fbbf24; --dot:#18213b; --shadow:0 1px 3px rgba(0,0,0,.4);
-    --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
+    --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-sede:#38bdf8; --t-porta:#facc15; --t-social:#e879f9; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
     --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; color-scheme:dark;
   }
 }
@@ -1169,7 +1471,7 @@ PAGE = r"""<!doctype html>
   --bg:#0a0f1e; --bg2:#121a31; --panel:#0e1528; --line:#1c2540; --fg:#e3e8fa; --mut:#8691b5;
   --card:#121a32; --card-b:#25304f; --acc:#7c96ff; --link:#313e68; --xlink:#c084fc;
   --warn:#fb7185; --ok:#4ade80; --amber:#fbbf24; --dot:#18213b; --shadow:0 1px 3px rgba(0,0,0,.4);
-  --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
+  --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-sede:#38bdf8; --t-porta:#facc15; --t-social:#e879f9; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
   --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; color-scheme:dark;
 }
 *{box-sizing:border-box}
@@ -1277,9 +1579,7 @@ header{grid-area:hdr;display:flex;align-items:center;gap:16px;padding:8px 14px;b
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:0;font-size:12.5px}
 dt{color:var(--mut)}
 dd{margin:0;word-break:break-word;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
-dd.extra .v{font-style:italic}
-dd.priv .v{filter:blur(5px);transition:filter .15s}
-body.reveal dd.priv .v,dd.priv:hover .v{filter:none}
+dd.extra .fv{font-style:italic}
 .tag{font-size:10px;padding:0 6px;border-radius:99px;color:var(--amber);border:1px solid color-mix(in srgb,var(--amber) 45%,transparent)}
 .keys{margin:10px 0 0;font-size:12px;line-height:1.9}
 .keys code{font-size:11px;padding:1px 6px;border-radius:6px;background:var(--bg2);cursor:pointer;white-space:nowrap}
@@ -1317,14 +1617,32 @@ body.reveal dd.priv .v,dd.priv:hover .v{filter:none}
 #term{grid-area:term;height:var(--th);display:flex;flex-direction:column;background:#090d19;color:#d5dbef;
   border-top:1px solid #1c2540;position:relative;font:12.5px/1.5 var(--mono);color-scheme:dark}
 #term.min{height:34px}
-#term.min #tout,#term.min .tin{display:none}
+#term.min .tpanes{display:none}
+.tpanes{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,var(--tsplit,1fr)) 6px minmax(0,1fr)}
+.tpane{display:flex;flex-direction:column;min-width:0;min-height:0}
+#vgrip{cursor:ew-resize;background:#121a30;border-left:1px solid #182038;border-right:1px solid #182038}
+#vgrip:hover{background:#1d2850}
+.ptitle{flex:none;display:flex;align-items:center;gap:8px;height:26px;padding:0 8px 0 14px;font:11px var(--sans);color:#6b76a0;text-transform:uppercase;letter-spacing:.06em}
+.ptitle .sp{flex:1}
+.ptitle button{color:#6b76a0;padding:1px 7px;font-size:11px;text-transform:none;letter-spacing:0}
+.ptitle button:hover{color:#fff;background:#151d35}
+.ptitle .run{color:#f2cc60;text-transform:none;letter-spacing:0}
+#xterm{flex:1;min-height:0;padding:2px 4px 6px 12px;overflow:hidden}
+#xterm .xterm{height:100%}
+#tip{position:absolute;z-index:4;pointer-events:none;max-width:360px;padding:10px 12px;border-radius:10px;background:var(--panel);border:1px solid var(--line);box-shadow:0 8px 24px rgba(0,0,0,.18);font-size:12px}
+#tip[hidden]{display:none}
+#tip .th{display:flex;align-items:baseline;gap:7px;font-weight:700;margin-bottom:7px;word-break:break-all}
+#tip .th .ic{color:var(--c)}
+#tip .th .tt{color:var(--mut);font-weight:400;font-size:11px;white-space:nowrap}
+#tip dl{font-size:11.5px;gap:3px 12px}
+#tip .ft{margin-top:7px;color:var(--mut);font-size:11px}
 #grip{position:absolute;top:-4px;left:0;right:0;height:8px;cursor:ns-resize;z-index:3}
 .thead{flex:none;display:flex;align-items:center;gap:10px;padding:0 10px 0 14px;height:34px;border-bottom:1px solid #182038;color:#8691b5;font:12px var(--sans)}
 .thead b{color:#c9d1ec;font-weight:600}
 .thead .sp{flex:1}
 .thead button{color:#8691b5;padding:2px 8px}
 .thead button:hover{color:#fff;background:#151d35}
-#tout{flex:1;overflow:auto;padding:8px 14px 2px}
+#tout{flex:1;overflow:auto;padding:4px 14px 2px}
 .tl{white-space:pre;min-height:1.5em}
 .tl.echo{color:#e3e8fa;margin-top:6px}
 .tl.err{color:#ff7b8a} .tl.warn{color:#f2cc60} .tl.dim,.tl.intro{color:#8691b5;white-space:pre-wrap}
@@ -1345,6 +1663,8 @@ body.reveal dd.priv .v,dd.priv:hover .v{filter:none}
   #meta,.live span{display:none}
   .search{max-width:none}
   header{gap:8px;padding:8px 10px}
+  .tpanes{grid-template-columns:minmax(0,1fr);grid-template-rows:1fr 1fr}
+  #vgrip{display:none}
 }
 </style>
 </head>
@@ -1368,7 +1688,8 @@ body.reveal dd.priv .v,dd.priv:hover .v{filter:none}
   <div id="markbar" class="overlay" hidden><span id="marktxt"></span><button id="markx" title="Rimuovi evidenziazione">✕</button></div>
   <div id="legend" class="overlay"></div>
   <div id="zoom" class="overlay"><button id="z-in" title="Zoom avanti">+</button><button id="z-out" title="Zoom indietro">−</button></div>
-  <div id="empty" class="overlay" hidden><div><b>Il grafo è vuoto</b>Crea il primo nodo dal terminale qui sotto, ad esempio:<code>mk Sede-Milano gruppo descrizione="Sede principale"</code></div></div>
+  <div id="tip" hidden></div>
+  <div id="empty" class="overlay" hidden><div><b>Il grafo è vuoto</b>Crea il primo nodo dal terminale qui sotto, ad esempio:<code>mk Milano sede citta=Milano provincia=MI</code></div></div>
 </main>
 <aside id="side">
   <nav class="tabs"><button data-tab="node" class="on">Nodo</button><button data-tab="dash">Dashboard</button></nav>
@@ -1377,9 +1698,19 @@ body.reveal dd.priv .v,dd.priv:hover .v{filter:none}
 </aside>
 <section id="term">
   <div id="grip" title="Trascina per ridimensionare"></div>
-  <div class="thead"><b>Terminale</b><span id="tmini"></span><span class="sp"></span><button id="tclear" title="Pulisci (Ctrl+L)">pulisci</button><button id="tmin" title="Mostra/nascondi (Ctrl+`)">▾</button></div>
-  <div id="tout"></div>
-  <div class="tin"><span id="tprompt"></span><input id="tin" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="help per i comandi"></div>
+  <div class="thead"><b>Terminali</b><span id="tmini"></span><span class="sp"></span><button id="tmin" title="Mostra/nascondi (Ctrl+`)">▾</button></div>
+  <div class="tpanes">
+    <div class="tpane" id="pane-g">
+      <div class="ptitle">grafo<span class="sp"></span><button id="tclear" title="Pulisci (Ctrl+L)">pulisci</button></div>
+      <div id="tout"></div>
+      <div class="tin"><span id="tprompt"></span><input id="tin" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="help per i comandi"></div>
+    </div>
+    <div id="vgrip" title="Trascina per ridimensionare"></div>
+    <div class="tpane" id="pane-s">
+      <div class="ptitle">sistema <span id="srun" class="run"></span><span class="sp"></span><button id="sreconnect" title="Nuova connessione al terminale">riconnetti</button></div>
+      <div id="xterm"></div>
+    </div>
+  </div>
 </section>
 <script>
 "use strict";
@@ -1405,7 +1736,7 @@ async function api(path, body) {
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 }
-const KNOWN = new Set(["root","gruppo","dipendente","host","server","software","rete","ip","dominio"]);
+const KNOWN = new Set(["root","gruppo","sede","dipendente","host","server","software","rete","ip","dominio","porta","social"]);
 const tk = (t) => (KNOWN.has(t) ? t : "gruppo");
 const shq = (s) => (/^[\w.\/:@%+=,-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'");
 
@@ -1461,7 +1792,7 @@ function ingest(data) {
   const groups = new Map();
   for (const n of nodes.values()) {
     n.twins = [];
-    if (n.type === "root" || n.type === "gruppo") continue;
+    if (["root", "gruppo", "sede", "porta"].includes(n.type)) continue;
     const k = n.type + "\u0000" + n.name;
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(n);
@@ -1520,7 +1851,6 @@ function buildNode(n) {
   const g = mk("g", { class: "node" }, L.nodes);
   g.dataset.id = n.id;
   g.style.setProperty("--c", `var(--t-${tk(n.type)})`);
-  mk("title", {}, g).textContent = n.path;
   mk("text", { class: "cwdm", x: -17, y: 0 }, g).textContent = "❯";
   mk("rect", { class: "card", x: 0, y: -18, width: n.w, height: 36, rx: 10 }, g);
   mk("rect", { class: "acc", x: 3, y: -10, width: 3, height: 20, rx: 1.5 }, g);
@@ -1544,8 +1874,9 @@ function buildNode(n) {
   }
   g.addEventListener("click", () => select(g.dataset.id, { panel: true }));
   g.addEventListener("dblclick", (ev) => { ev.preventDefault(); toggle(g.dataset.id); });
-  g.addEventListener("mouseenter", () => hover(g.dataset.id));
-  g.addEventListener("mouseleave", () => hover(null));
+  g.addEventListener("mouseenter", (ev) => { hover(g.dataset.id); showTip(g.dataset.id, ev); });
+  g.addEventListener("mousemove", moveTip);
+  g.addEventListener("mouseleave", () => { hover(null); hideTip(); });
   const e = { g, sig: sig(n) };
   if (n.parent) {
     e.link = mk("path", { class: "link" }, L.links);
@@ -1553,7 +1884,36 @@ function buildNode(n) {
   }
   return e;
 }
-function kill(e) { e.g.remove(); if (e.link) e.link.remove(); if (e.lbl) e.lbl.remove(); }
+function kill(e) { if (tipId === e.g.dataset.id) hideTip(); e.g.remove(); if (e.link) e.link.remove(); if (e.lbl) e.lbl.remove(); }
+
+/* tooltip: tutti i campi del nodo (i riservati restano nascosti finché non si sceglie "mostra riservati") */
+const tip = $("#tip");
+let tipId = null;
+function showTip(id, ev) {
+  const n = nodes.get(id);
+  if (!n || drag) return;
+  tipId = id;
+  const ty = G.types[n.type];
+  let h = `<div class="th" style="--c:var(--t-${tk(n.type)})"><span class="ic">${esc(icon(n))}</span><span>${esc(n.name)}</span><span class="tt">${esc(ty ? ty.label : "radice")}</span></div>`;
+  if (n.type === "root") h += `<div class="mut">${G.stats.total} nodi</div>`;
+  else if (n.fields.length) {
+    h += `<dl>` + n.fields.map((f) => `<dt>${esc(f.l)}</dt><dd><span${f.x ? ' class="i"' : ""}>${esc(f.v)}</span></dd>`).join("") + `</dl>`;
+  } else h += `<div class="mut">nessun campo compilato</div>`;
+  if (n.kids.length) h += `<div class="ft">${n.kids.length} figli diretti · ${n.desc} in totale</div>`;
+  tip.innerHTML = h;
+  tip.hidden = false;
+  moveTip(ev);
+}
+function moveTip(ev) {
+  if (tip.hidden) return;
+  const r = stage.getBoundingClientRect();
+  let x = ev.clientX - r.left + 16, y = ev.clientY - r.top + 16;
+  if (x + tip.offsetWidth > r.width - 8) x = ev.clientX - r.left - tip.offsetWidth - 12;
+  if (y + tip.offsetHeight > r.height - 8) y = Math.max(8, r.height - tip.offsetHeight - 8);
+  tip.style.left = Math.max(8, x) + "px";
+  tip.style.top = y + "px";
+}
+function hideTip() { tipId = null; tip.hidden = true; }
 
 function render(animate = true) {
   vis = layout();
@@ -1712,6 +2072,7 @@ svg.addEventListener("wheel", (e) => {
 }, { passive: false });
 let drag = null;
 svg.addEventListener("pointerdown", (e) => {
+  hideTip();
   if (e.button !== 0 || e.target.closest(".node")) return;
   cancelAnimationFrame(tAnim);
   drag = { x: e.clientX, y: e.clientY, tx: T.x, ty: T.y };
@@ -1829,15 +2190,14 @@ function renderPanel() {
   const acts = [["＋ figlio", "mk ", "", n.path]];
   if (n.type !== "root") acts.push(["✎ modifica", `edit ${qp} `]);
   acts.push(["Aa rinomina", `rename ${qp} `]);
-  if (n.type !== "root") acts.push(["⇄ sposta", `mv ${qp} `], ["✕ elimina", `rm ${n.kids.length ? "-r " : ""}${qp}`, "danger"]);
+  if (n.type !== "root") acts.push(["⇄ sposta", `mv ${qp} `], ["⇆ tipo", `chtype ${qp} `], ["✕ elimina", `rm ${n.kids.length ? "-r " : ""}${qp}`, "danger"]);
   h += `<div class="acts">` + acts.map(([t, cmd, cls, cd]) =>
     `<button class="act ${cls || ""}" data-ins="${esc(cmd)}"${cd ? ` data-cd="${esc(cd)}"` : ""}>${t}</button>`).join("") + `</div>`;
 
   if (ty) {
-    const hasPriv = n.fields.some((f) => f.p);
-    h += `<section><h3>Campi${hasPriv ? `<button id="reveal">${document.body.classList.contains("reveal") ? "nascondi riservati" : "mostra riservati"}</button>` : ""}</h3>`;
+    h += `<section><h3>Campi</h3>`;
     h += n.fields.length
-      ? `<dl>` + n.fields.map((f) => `<dt>${esc(f.l)}</dt><dd class="${f.p ? "priv" : ""}${f.x ? " extra" : ""}"><span class="v">${esc(f.v)}</span>${f.p ? '<span class="tag">riservato</span>' : ""}${f.x ? '<span class="tag">fuori schema</span>' : ""}</dd>`).join("") + `</dl>`
+      ? `<dl>` + n.fields.map((f) => `<dt>${esc(f.l)}</dt><dd class="${f.x ? "extra" : ""}"><span class="fv">${esc(f.v)}</span>${f.p ? '<span class="tag">riservato</span>' : ""}${f.x ? '<span class="tag">fuori schema</span>' : ""}</dd>`).join("") + `</dl>`
       : `<p class="mut" style="margin:0">Nessun campo compilato.</p>`;
     const missing = ty.fields.filter((f) => !n.fields.some((x) => x.k === f.k));
     if (missing.length) {
@@ -1860,7 +2220,7 @@ function renderPanel() {
       Doppio clic o <code>+</code>/<code>−</code>: comprime/espande il ramo.<br>
       Trascina per spostarti, rotella per lo zoom, <code>F</code> adatta, <code>/</code> cerca.<br><br>
       Nel terminale i campi si passano come <code>campo=valore</code>:<br>
-      <code>mk Sede-Roma gruppo</code><br><code>mk web01 server servizio=nginx porta=443</code><br>
+      <code>mk Roma sede citta=Roma provincia=RM</code><br><code>mk web01 server servizio=nginx porta=443</code><br>
       <code>mk 10.0.10.14/24 ip assegnazione=statico</code><br><code>edit web01 versione=1.27</code></div></section>`;
   } else {
     h += `<section><h3>Metadati</h3><dl><dt>id</dt><dd><code>${esc(n.id)}</code></dd><dt>creato</dt><dd>${esc((n.created || "").replace("T", " "))}</dd></dl></section>`;
@@ -1868,9 +2228,8 @@ function renderPanel() {
   $("#p-node").innerHTML = h;
 }
 $("#p-node").addEventListener("click", (e) => {
-  const t = e.target.closest("[data-ins],[data-sel],#reveal");
+  const t = e.target.closest("[data-ins],[data-sel]");
   if (!t) return;
-  if (t.id === "reveal") { document.body.classList.toggle("reveal"); renderPanel(); return; }
   if (t.dataset.sel) { select(t.dataset.sel, { center: true }); return; }
   if (t.dataset.cd) { cwd = t.dataset.cd; updatePrompt(); classes(); }
   insertCmd(t.dataset.ins, t.dataset.ins === "mk " ? "<nome> <tipo> campo=valore …" : "");
@@ -1879,14 +2238,9 @@ $("#p-node").addEventListener("click", (e) => {
 function renderDash() {
   const s = G.stats;
   const cnt = (k) => (s.by_type.find((t) => t.key === k) || {}).count || 0;
-  const ko = s.checks.filter((c) => c.count).length;
   const sec = (title, body) => `<section><h3>${title}</h3>${body || '<span class="mut">—</span>'}</section>`;
   let h = `<div class="kpis"><div><b>${s.total}</b><span>nodi</span></div><div><b>${cnt("host")}</b><span>host</span></div>
-    <div><b>${cnt("server")}</b><span>server</span></div><div class="${ko ? "bad" : "good"}"><b>${ko}</b><span>controlli KO</span></div></div>`;
-  h += sec("Controlli", s.checks.map((c, i) =>
-    `<button class="row chk ${c.count ? (c.severe ? "sev" : "wrn") : "ok"}" data-check="${i}" ${c.count ? "" : "disabled"}>
-      <span class="m">${c.count ? (c.severe ? "✖" : "⚠") : "✓"}</span><span class="l">${esc(c.label)}</span><b>${c.count}</b></button>`).join("") +
-    s.conflicts.map((c) => `<div class="conf">${esc(c.ip)} → ${c.owners.map(esc).join(", ")}</div>`).join(""));
+    <div><b>${cnt("server")}</b><span>server</span></div><div><b>${cnt("ip")}</b><span>IP</span></div></div>`;
   const mt = Math.max(1, ...s.by_type.map((t) => t.count));
   h += sec("Asset", s.by_type.map((t) =>
     `<button class="row" data-type="${t.key}" style="--c:var(--t-${t.key})" ${t.count ? "" : "disabled"}><span class="m">${esc(t.icon)}</span>
@@ -1897,6 +2251,10 @@ function renderDash() {
       <span class="bar"><i style="width:${(100 * x.n / mn).toFixed(1)}%"></i></span><b>${x.n}</b></button>`).join(""));
   h += sec("Servizi", s.services.map((x) =>
     `<button class="row" data-svc="${esc(x.k)}" style="--c:var(--t-server)"><span class="m">▲</span><span class="l">${esc(x.k)}</span><b>${x.n}</b></button>`).join(""));
+  const mp = Math.max(1, ...s.ports.map((x) => x.n));
+  h += sec("Porte", s.ports.map((x) =>
+    `<button class="row" data-port="${esc(x.k)}" style="--c:var(--t-porta)"><span class="m">⊙</span><span class="l">${esc(x.k === "?" ? "(servizio ignoto)" : x.k)}</span>
+      ${x.ext ? `<span class="tag" title="esposte a internet">${x.ext} ext</span>` : ""}<span class="bar"><i style="width:${(100 * x.n / mp).toFixed(1)}%"></i></span><b>${x.n}</b></button>`).join(""));
   h += sec("Software", s.software.map((x) =>
     `<button class="row" data-sw="${esc(x.k)}" style="--c:var(--t-software)"><span class="m">◇</span><span class="l">${esc(x.k)}</span>
       <span class="vers ${x.versions.length > 1 ? "multi" : ""}">${x.versions.slice(0, 3).map((v) => `<code>${esc(v)}</code>`).join("")}${x.versions.length > 3 ? "…" : ""}</span><b>×${x.n}</b></button>`).join(""));
@@ -1906,11 +2264,13 @@ $("#p-dash").addEventListener("click", (e) => {
   const b = e.target.closest("button.row");
   if (!b || b.disabled) return;
   const d = b.dataset;
-  if (d.check) { const c = G.stats.checks[+d.check]; setMark(c.label, () => G.stats.checks[+d.check].ids.filter((id) => nodes.has(id))); }
-  else if (d.type) setMark(G.types[d.type].plural, byType(d.type));
+  if (d.type) setMark(G.types[d.type].plural, byType(d.type));
   else if (d.net) setMark(d.net, byField("rete", "tipo", d.net));
   else if (d.svc) setMark("servizio " + d.svc, byField("server", "servizio", d.svc));
   else if (d.sw) setMark(d.sw, byName("software", d.sw));
+  else if (d.port) setMark("porte " + d.port, d.port === "?"
+    ? () => [...nodes.values()].filter((n) => n.type === "porta" && !n.fields.some((f) => f.k === "servizio")).map((n) => n.id)
+    : byField("porta", "servizio", d.port));
 });
 function renderLegend() {
   $("#legend").innerHTML = Object.entries(G.types).map(([k, t]) =>
@@ -1971,6 +2331,26 @@ function insertCmd(text, placeholder) {
   tin.focus();
   tin.setSelectionRange(text.length, text.length);
 }
+/* Stesse regole di split_chain() in Python: tenerle allineate. */
+function splitChain(line) {
+  const out = []; let cur = "", op = "", q = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) {
+      cur += ch;
+      if (ch === q) q = null;
+      else if (ch === "\\" && q === '"' && i + 1 < line.length) cur += line[++i];
+    } else if (ch === "'" || ch === '"') { q = ch; cur += ch; }
+    else if (ch === "\\" && i + 1 < line.length) { cur += ch + line[++i]; }
+    else if (ch === ";" || line.startsWith("&&", i) || line.startsWith("||", i)) {
+      out.push({ op, cmd: cur });
+      op = ch === ";" ? ";" : line.slice(i, i + 2);
+      cur = ""; i += op.length - 1;
+    } else cur += ch;
+  }
+  out.push({ op, cmd: cur });
+  return out;
+}
 async function exec(raw) {
   const line = raw.trim();
   tprint(`<span class="pr">${esc(promptText())}</span> ${esc(raw)}`, "echo");
@@ -1978,21 +2358,28 @@ async function exec(raw) {
   if (!line) return;
   if (hist[hist.length - 1] !== line) { hist.push(line); hist = hist.slice(-300); store.set("netgraph:hist", hist); }
   hi = hist.length; draft = "";
-  const toks = line.split(/\s+/), cmd = toks[0];
-  if (cmd === "clear" || cmd === "cls") { tout.replaceChildren(); return; }
-  let send = line;
-  if (cmd === "rm" && !toks.some((t) => t === "-f" || t === "-rf")) {
+  if (line === "clear" || line === "cls") { tout.replaceChildren(); return; }
+  // conferma per ogni rm della catena (anche quelli che && / || potrebbero poi saltare)
+  const segs = splitChain(line);
+  for (const s of segs) {
+    const toks = s.cmd.trim().split(/\s+/);
+    if (toks[0] !== "rm" || toks.some((t) => t === "-f" || t === "-rf")) continue;
     const target = toks.slice(1).filter((t) => !t.startsWith("-")).join(" ");
     if (target && !confirm(`Eliminare ${target}${toks.includes("-r") ? " e tutto il suo contenuto" : ""}?`)) {
-      tprint("annullato", "warn"); return;
+      tprint("annullato: nessun comando eseguito", "warn"); return;
     }
-    send += " -f";
+    s.cmd = s.cmd.replace(/\s*$/, " -f");
   }
+  const send = segs.map((s, i) => (i ? ` ${s.op} ` : "") + s.cmd).join("");
   term.classList.add("busy");
   const prev = cwd;
   try {
     const r = await api("/api/cmd", { line: send, cwd, cols: termCols() });
-    if (r.out) tprint(ansi(r.out.replace(/\n+$/, "")));
+    let o = r.out || "";
+    const k = o.lastIndexOf("\x1bc");               // clear dentro una catena
+    if (k >= 0) { tout.replaceChildren(); o = o.slice(k + 2); }
+    o = o.replace(/\n+$/, "");
+    if (o) tprint(ansi(o));
     cwd = r.cwd;
     updatePrompt();
     if (String(r.version) !== String(version)) await refresh();
@@ -2051,6 +2438,149 @@ function toggleTerm() {
 }
 $("#tmin").onclick = toggleTerm;
 $("#tclear").onclick = () => { tout.replaceChildren(); tin.focus(); };
+
+/* ---------------- terminale di sistema: PTY via HTTP + xterm.js ---------------- */
+const XT = { term: null, fit: null, dead: false, replay: false };
+const xbox = $("#xterm");
+function xmsg(t, cls) { xbox.innerHTML = `<div class="tl ${cls || "dim"}" style="padding:6px 2px;white-space:pre-wrap">${esc(t)}</div>`; }
+function loadAsset(tag, url) {
+  return new Promise((ok, ko) => {
+    const e = document.createElement(tag);
+    if (tag === "link") { e.rel = "stylesheet"; e.href = url; } else e.src = url;
+    e.onload = ok; e.onerror = () => ko(new Error(url));
+    document.head.appendChild(e);
+  });
+}
+function xfit() {
+  if (!XT.term || term.classList.contains("min") || !xbox.clientWidth || !xbox.clientHeight) return;
+  try { XT.fit.fit(); } catch (e) { /* layout non pronto */ }
+}
+/* Trasporto HTTP: l'output arriva con richieste long-poll, l'input con POST in ordine
+   e accorpati. Stesso canale del resto della pagina. */
+function xstatus(t) { $("#srun").textContent = t; }
+let XTX = null;                  // { send(o), close() }
+let XTGEN = 0;
+function xsend(o) { if (XTX) XTX.send(o); }
+function xonText(m) {
+  if ("replay" in m) {
+    if (m.replay) XT.replay = true;
+    else XT.term.write("", () => { XT.replay = false; });   // dopo che xterm ha elaborato tutto
+    return;
+  }
+  if ("exit" in m) {
+    XT.dead = true;
+    XT.term.write(`\r\n\x1b[2m[shell terminata${m.exit != null ? " (exit " + m.exit + ")" : ""} — premi un tasto per aprirne un'altra]\x1b[0m\r\n`);
+  } else if (m.error) { XT.dead = true; XT.term.write(`\r\n\x1b[31m${m.error}\x1b[0m\r\n`); xstatus("● errore: vedi sopra"); }
+}
+function xready() {
+  XT.term.reset();
+  xstatus("");
+  xfit();
+  xsend({ t: "r", c: XT.term.cols, r: XT.term.rows });
+}
+function xlost(why) {
+  XTX = null;
+  if (!XT.dead) xstatus(`● disconnesso${why ? ": " + why : ""} · premi un tasto o “riconnetti”`);
+}
+function xconnect() {
+  if (XTX) XTX.close();
+  XTX = null;
+  XT.dead = false;
+  xconnectHttp(++XTGEN);
+}
+async function xconnectHttp(gen) {
+  let r;
+  try { r = await api("/api/pty/open", {}); } catch (e) { if (gen === XTGEN) xlost("server non raggiungibile"); return; }
+  if (gen !== XTGEN) { api("/api/pty/close", { id: r.id }).catch(() => {}); return; }
+  if (r.error) { xonText({ error: r.error }); XTX = null; return; }
+  const id = r.id;
+  let pend = "", busy = false;
+  const flush = async () => {                        // input in ordine, accorpato, a pezzi ≤ 32 KB
+    busy = true;
+    while (pend && gen === XTGEN) {
+      const d = pend.slice(0, 32768); pend = pend.slice(d.length);
+      try { await api("/api/pty/write", { id, d }); } catch (e) { pend = ""; }
+    }
+    busy = false;
+  };
+  XTX = {
+    send: (o) => {
+      if (o.t === "i") { pend += o.d; if (!busy) flush(); }
+      else api("/api/pty/resize", { id, c: o.c, r: o.r }).catch(() => {});
+    },
+    close: () => { XTGEN++; api("/api/pty/close", { id }).catch(() => {}); },
+  };
+  xready();
+  while (gen === XTGEN) {
+    let d;
+    try { d = await api(`/api/pty/read?id=${id}`); } catch (e) { if (gen === XTGEN) xlost("server non raggiungibile"); return; }
+    if (gen !== XTGEN) return;
+    for (const m of d.msgs) {
+      if (m.b !== undefined) XT.term.write(Uint8Array.from(atob(m.b), (ch) => ch.charCodeAt(0)));
+      else xonText(m.j);
+    }
+    if (d.closed) { xlost(""); return; }
+  }
+}
+async function sInit() {
+  let info;
+  try { info = await api("/api/pty/info"); } catch (e) { setTimeout(sInit, 2000); return; }
+  if (!info.enabled) { xmsg("terminale di sistema disattivato (avviato con --no-terminal o sistema senza PTY)"); return; }
+  xmsg("caricamento di xterm.js…");
+  try {
+    await loadAsset("link", "/vendor/xterm.css");
+    await loadAsset("script", "/vendor/xterm.js");
+    await loadAsset("script", "/vendor/addon-fit.js");
+  } catch (e) {
+    xmsg("impossibile caricare xterm.js. Al primo avvio netgraph lo scarica da registry.npmjs.org " +
+         "(serve internet una sola volta), poi resta in ~/.cache/netgraph/. Il motivo è nel terminale di netgraph.", "err");
+    return;
+  }
+  xbox.replaceChildren();
+  XT.term = new Terminal({
+    fontFamily: MONO, fontSize: 12.5, cursorBlink: true, scrollback: 10000,
+    theme: { background: "#090d19", foreground: "#d5dbef", cursor: "#7ee787", cursorAccent: "#090d19", selectionBackground: "#2b3a66" },
+  });
+  XT.fit = new FitAddon.FitAddon();
+  XT.term.loadAddon(XT.fit);
+  XT.term.open(xbox);
+  XT.term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== "keydown") return true;
+    if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {          // Ctrl+Shift+C copia (Ctrl+C resta SIGINT)
+      const sel = XT.term.getSelection();
+      if (sel) navigator.clipboard.writeText(sel).catch(() => {});
+      return false;
+    }
+    if (e.ctrlKey && e.key === "`") return false;                 // scorciatoia della pagina
+    return true;
+  });
+  XT.term.onData((d) => {
+    if (XT.replay) return;                                        // risposte automatiche al replay
+    if (!XTX || XT.dead) { xconnect(); return; }
+    xsend({ t: "i", d });
+  });
+  XT.term.onResize(({ cols, rows }) => xsend({ t: "r", c: cols, r: rows }));
+  new ResizeObserver(() => xfit()).observe(xbox);
+  $("#sreconnect").onclick = () => { xconnect(); XT.term.focus(); };
+  xconnect();
+}
+/* divisore verticale tra i due terminali */
+const vgrip = $("#vgrip"), panes = document.querySelector(".tpanes");
+const split0 = store.get("netgraph:tsplit", null);
+if (split0) panes.style.setProperty("--tsplit", split0 + "fr");
+vgrip.addEventListener("pointerdown", (e) => {
+  vgrip.setPointerCapture(e.pointerId);
+  const mv = (ev) => {
+    const r = panes.getBoundingClientRect();
+    const f = clamp((ev.clientX - r.left) / r.width, 0.15, 0.85);
+    const v = +(f / (1 - f)).toFixed(3);
+    panes.style.setProperty("--tsplit", v + "fr");
+    store.set("netgraph:tsplit", v);
+  };
+  const up = () => { vgrip.removeEventListener("pointermove", mv); vgrip.removeEventListener("pointerup", up); };
+  vgrip.addEventListener("pointermove", mv);
+  vgrip.addEventListener("pointerup", up);
+});
 if (store.get("netgraph:termmin", false)) { term.classList.add("min"); $("#tmin").textContent = "▴"; }
 const th = store.get("netgraph:th", null);
 if (th) document.body.style.setProperty("--th", th + "px");
@@ -2137,12 +2667,13 @@ window.addEventListener("resize", () => { if (!vis.length) return; clearTimeout(
 
 (async function boot() {
   updatePrompt();
-  tprint("netgraph web — stessi comandi della shell ('help'). Qui i campi si passano come campo=valore, senza domande interattive.", "intro");
+  tprint("netgraph — 'help' per i comandi. I campi si passano come campo=valore.", "intro");
   tprint("Clic su un nodo = cd lì · doppio clic = comprimi/espandi · Tab completa · ↑↓ cronologia · Ctrl+L pulisce · ` mostra/nasconde", "intro");
   for (;;) {
     try { await refresh(); setLive(true); break; } catch (e) { setLive(false); await sleep(1500); }
   }
   watch();
+  sInit();
   if (!term.classList.contains("min")) tin.focus();
 })();
 })();
@@ -2150,6 +2681,220 @@ window.addEventListener("resize", () => { if (!vis.length) return; clearTimeout(
 </body>
 </html>
 """
+
+
+# --------------------------------------------------------------------------- #
+# Terminale di sistema: PTY condiviso via HTTP long-poll, xterm.js in cache
+# --------------------------------------------------------------------------- #
+XTERM_PKGS = {   # url, sha256 del .tgz, {file servito: percorso nel pacchetto}
+    "xterm": ("https://registry.npmjs.org/@xterm/xterm/-/xterm-6.0.0.tgz",
+              "908e66e04af6c8dc6b00dd3b54de088e2e81e5ed866284fd6c2fb3c2d1c7a3f6",
+              {"xterm.js": "package/lib/xterm.js", "xterm.css": "package/css/xterm.css"}),
+    "fit": ("https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.11.0.tgz",
+            "26003b4517a132b64e4ff228fd88a5fda3fff5e606c76093f6dcff772e9ecec0",
+            {"addon-fit.js": "package/lib/addon-fit.js"}),
+}
+VENDOR_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                          "netgraph", "xterm-6.0.0")
+VENDOR_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+_vendor_lock = threading.Lock()
+
+
+def vendor_file(name: str) -> bytes:
+    """File di xterm.js dalla cache; al primo uso scarica il pacchetto e verifica lo SHA-256.
+    Senza internet si possono copiare a mano i file in VENDOR_DIR."""
+    pkg = next((v for v in XTERM_PKGS.values() if name in v[2]), None)
+    if pkg is None:
+        raise KeyError(name)
+    target = os.path.join(VENDOR_DIR, name)
+    with _vendor_lock:
+        if not os.path.exists(target):
+            url, sha, files = pkg
+            with urllib.request.urlopen(url, timeout=30) as r:
+                data = r.read(10_000_000)
+            if hashlib.sha256(data).hexdigest() != sha:
+                raise ValueError(f"SHA-256 non corrispondente per {url}")
+            os.makedirs(VENDOR_DIR, exist_ok=True)
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                for out, member in files.items():
+                    fh = tf.extractfile(member)
+                    if fh is None:
+                        raise ValueError(f"{member} mancante in {url}")
+                    tmp = os.path.join(VENDOR_DIR, out + ".tmp")
+                    with open(tmp, "wb") as w:
+                        w.write(fh.read())
+                    os.replace(tmp, os.path.join(VENDOR_DIR, out))
+            log(f"{url.rsplit('/', 1)[1]} verificato e salvato in {VENDOR_DIR}")
+        with open(target, "rb") as fh:
+            return fh.read()
+
+
+def log(msg: str) -> None:
+    """Riga datata nel terminale da cui è stato avviato netgraph."""
+    print(c(f"{dt.datetime.now():%H:%M:%S} ", "2") + msg, file=sys.stderr, flush=True)
+
+
+class PtySession:
+    """Un terminale per server, condiviso tra le schede; sopravvive al ricaricamento della
+    pagina (al collegamento viene rimandato l'output recente). Se la shell termina, la
+    successiva connessione ne avvia un'altra."""
+    BACKLOG = 256 * 1024
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.pid: int | None = None
+        self.fd: int | None = None
+        self.backlog = bytearray()
+        self.clients: set[PollConn] = set()
+        self.cwd = os.getcwd()
+        self.shell = os.environ.get("SHELL") or shutil.which("bash") or "/bin/sh"
+
+    def _spawn(self) -> None:                   # con self.lock acquisito
+        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
+        pid, fd = pty.fork()                    # type: ignore[union-attr]
+        if pid == 0:                            # figlio: solo exec
+            try:
+                os.chdir(self.cwd)
+            except OSError:
+                pass
+            try:
+                os.execvpe(self.shell, [self.shell], env)
+            finally:
+                os._exit(127)
+        self.pid, self.fd, self.backlog = pid, fd, bytearray()
+        log(f"shell {self.shell} avviata (pid {pid}) in {self.cwd}")
+        threading.Thread(target=self._pump, args=(pid, fd), daemon=True).start()
+
+    def _pump(self, pid: int, fd: int) -> None:
+        while True:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:                     # EIO: la shell ha chiuso il terminale
+                data = b""
+            if not data:
+                break
+            with self.lock:
+                self.backlog += data
+                if len(self.backlog) > self.BACKLOG:
+                    cut = len(self.backlog) - self.BACKLOG
+                    nl = self.backlog.find(b"\n", cut)
+                    del self.backlog[: nl + 1 if nl >= 0 else cut]
+                clients = list(self.clients)
+            for cl in clients:
+                cl.send_bin(data)
+        code = None
+        with contextlib.suppress(ChildProcessError):
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        how = f"segnale {signal.Signals(-code).name}" if code is not None and code < 0 else f"exit {code}"
+        log(f"shell pid {pid} terminata ({how})")
+        with self.lock:
+            if self.pid == pid:
+                self.pid = self.fd = None
+            clients = list(self.clients)
+        for cl in clients:
+            cl.send_text(json.dumps({"exit": code}))
+            cl.close()
+
+    def attach(self, cl: PollConn) -> None:
+        with self.lock:
+            if self.pid is None:
+                self._spawn()
+            if self.backlog:                    # sotto lock: niente output perso o duplicato
+                # il client ignora le risposte di xterm.js alle interrogazioni contenute
+                # nell'output rimandato (DA, colori…): finirebbero nella shell come input
+                cl.send_text('{"replay": true}')
+                cl.send_bin(bytes(self.backlog))
+                cl.send_text('{"replay": false}')
+            self.clients.add(cl)
+
+    def detach(self, cl: PollConn) -> None:
+        with self.lock:
+            self.clients.discard(cl)
+
+    def write(self, data: bytes) -> None:
+        fd = self.fd
+        while fd is not None and data:
+            try:
+                n = os.write(fd, data)
+            except OSError:
+                return
+            data = data[n:]
+
+    def resize(self, cols: int, rows: int) -> None:
+        fd = self.fd
+        if fd is not None and 0 < cols < 1000 and 0 < rows < 1000:
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def shutdown(self) -> None:
+        pid = self.pid
+        if pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGHUP)
+
+
+PTY: PtySession | None = None
+
+
+class PollConn:
+    """Una pagina collegata al terminale. L'output della shell si accoda e il browser lo
+    ritira con richieste long-poll; l'input arriva con POST. Solo HTTP normale, lo stesso
+    canale del resto della pagina: niente WebSocket, che estensioni, proxy o antivirus
+    possono bloccare."""
+    IDLE = 60                                   # s senza letture: sessione abbandonata
+
+    def __init__(self) -> None:
+        self.id = secrets.token_hex(8)
+        self.q: list[dict] = []
+        self.cond = threading.Condition()
+        self.closed = False
+        self.seen = time.monotonic()
+
+    def send_bin(self, data: bytes) -> None:
+        with self.cond:
+            if self.q and "b" in self.q[-1] and len(self.q[-1]["raw"]) < 262144:
+                self.q[-1]["raw"] += data         # accorpa i pezzi consecutivi
+            else:
+                self.q.append({"b": True, "raw": data})
+            self.cond.notify_all()
+
+    def send_text(self, text: str) -> None:
+        with self.cond:
+            self.q.append({"j": json.loads(text)})
+            self.cond.notify_all()
+
+    def close(self) -> None:
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def take(self, timeout: float) -> tuple[list[dict], bool]:
+        with self.cond:
+            self.cond.wait_for(lambda: self.q or self.closed, timeout)
+            out, self.q = self.q, []
+            self.seen = time.monotonic()
+            done = self.closed and not self.q
+        msgs = [{"b": base64.b64encode(bytes(m["raw"])).decode()} if "b" in m else m for m in out]
+        for m in out:
+            if "raw" in m:
+                m["raw"] = b""
+        return msgs, done
+
+
+POLLS: dict[str, PollConn] = {}
+_polls_lock = threading.Lock()
+
+
+def poll_reap() -> None:
+    now = time.monotonic()
+    with _polls_lock:
+        dead = [k for k, pc in POLLS.items() if pc.closed or now - pc.seen > PollConn.IDLE]
+        gone = [POLLS.pop(k) for k in dead]
+    for pc in gone:
+        if PTY:
+            PTY.detach(pc)
 
 
 # --------------------------------------------------------------------------- #
@@ -2190,7 +2935,7 @@ class WebServer:
         buf = io.StringIO()
         _tls.color, _tls.cols = True, max(40, min(cols, 300))
         try:
-            sh = Shell(self.root, self.path, web=True, stdout=buf,
+            sh = Shell(self.root, self.path, stdout=buf,
                        start_path=str(body.get("cwd", "/")))
             sh.onecmd(line)
             return {"out": buf.getvalue(), "cwd": sh.cwd.path, "version": HUB.version}
@@ -2204,14 +2949,14 @@ class WebServer:
         items: list[dict] = []
         try:
             with HUB.hold(timeout=3):
-                sh = Shell(self.root, self.path, web=True, stdout=io.StringIO())
+                sh = Shell(self.root, self.path, stdout=io.StringIO())
                 try:
                     sh.cwd = sh.resolve(str(body.get("cwd", "/")))
                 except ShellError:
                     pass
                 if not line[:beg].strip():
                     names = sorted({n[3:] for n in sh.get_names()
-                                    if n.startswith("do_") and n != "do_EOF"
+                                    if n.startswith("do_")
                                     and n[3:].startswith(text)})
                     items = [{"t": n, "d": False} for n in names]
                 else:
@@ -2248,15 +2993,20 @@ class WebServer:
                     self.send_header("Referrer-Policy", "no-referrer")
                     if ctype.startswith("text/html"):
                         self.send_header("Content-Security-Policy",
-                                         "default-src 'none'; script-src 'unsafe-inline'; "
-                                         "style-src 'unsafe-inline'; connect-src 'self'; "
-                                         "img-src 'self' data:; frame-ancestors 'none'")
+                                         "default-src 'none'; script-src 'self' 'unsafe-inline'; "
+                                         "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                                         "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'")
                     self.end_headers()
                     self.wfile.write(data)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
             def _guard(self, need_token: bool = True) -> bool:
+                # Solo connessioni dalla macchina stessa. Il server ascolta comunque solo su
+                # 127.0.0.1, questo è un secondo controllo nel caso il bind venga cambiato.
+                if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                    self._send(403, {"error": "solo connessioni locali"})
+                    return False
                 # Host fisso: blocca il DNS rebinding. Token: blocca altre pagine/utenti.
                 if self.headers.get("Host", "") not in srv.hosts:
                     self._send(403, {"error": "host non ammesso"})
@@ -2280,6 +3030,20 @@ class WebServer:
                     self._send(200, PAGE.replace("__TOKEN__", srv.token).encode(),
                                "text/html; charset=utf-8")
                     return
+                if u.path.startswith("/vendor/"):         # librerie pubbliche: niente token
+                    if not self._guard(need_token=False):
+                        return
+                    name = u.path[len("/vendor/"):]
+                    try:
+                        data = vendor_file(name)
+                    except KeyError:
+                        self._send(404, {"error": "non trovato"})
+                    except Exception as e:              # rete assente, hash errato…
+                        log(f"xterm.js non disponibile: {e!r}")
+                        self._send(502, {"error": str(e)})
+                    else:
+                        self._send(200, data, VENDOR_TYPES[os.path.splitext(name)[1]])
+                    return
                 if not self._guard():
                     return
                 try:
@@ -2288,6 +3052,17 @@ class WebServer:
                     elif u.path == "/api/wait":
                         seen = parse_qs(u.query).get("v", [""])[0]
                         self._send(200, {"version": HUB.wait(seen, 25)})
+                    elif u.path == "/api/pty/info":
+                        self._send(200, {"enabled": PTY is not None})
+                    elif u.path == "/api/pty/read":
+                        pc = POLLS.get(parse_qs(u.query).get("id", [""])[0])
+                        if pc is None:
+                            self._send(200, {"msgs": [], "closed": True})
+                        else:
+                            msgs, done = pc.take(20)
+                            if done:
+                                poll_reap()
+                            self._send(200, {"msgs": msgs, "closed": done})
                     else:
                         self._send(404, {"error": "non trovato"})
                 except Busy:
@@ -2315,75 +3090,188 @@ class WebServer:
                     self._send(200, srv.run(body))
                 elif path == "/api/complete":
                     self._send(200, srv.complete(body))
+                elif path.startswith("/api/pty/") and PTY is None:
+                    self._send(403, {"error": "terminale di sistema disattivato"})
+                elif path == "/api/pty/open":
+                    poll_reap()
+                    pc = PollConn()
+                    try:
+                        PTY.attach(pc)  # type: ignore[union-attr]
+                    except Exception as e:
+                        log(f"impossibile avviare la shell {PTY.shell!r}: {e!r}")  # type: ignore[union-attr]
+                        self._send(200, {"error": f"impossibile avviare la shell: {e}"})
+                        return
+                    with _polls_lock:
+                        POLLS[pc.id] = pc
+                    self._send(200, {"id": pc.id})
+                elif path in ("/api/pty/write", "/api/pty/resize", "/api/pty/close"):
+                    pc = POLLS.get(str(body.get("id", "")))
+                    if pc is None:
+                        self._send(200, {"ok": False})
+                        return
+                    if path == "/api/pty/write":
+                        PTY.write(str(body.get("d", "")).encode())  # type: ignore[union-attr]
+                    elif path == "/api/pty/resize":
+                        try:
+                            PTY.resize(int(body.get("c", 0)), int(body.get("r", 0)))  # type: ignore[union-attr]
+                        except (TypeError, ValueError):
+                            pass
+                    else:
+                        pc.close()
+                        poll_reap()
+                    self._send(200, {"ok": True})
+
                 else:
                     self._send(404, {"error": "non trovato"})
 
         return Handler
 
 
-SERVER: WebServer | None = None
-
-
-def start_web(root: Node, path: str, port: int = DEFAULT_PORT,
-              open_browser: bool = True) -> WebServer:
-    global SERVER
-    if SERVER is None:
-        SERVER = WebServer(root, path, port)
-        threading.Thread(target=SERVER.httpd.serve_forever, name="netgraph-web",
-                         daemon=True).start()
-        if open_browser:
-            threading.Timer(0.3, webbrowser.open, (SERVER.url,)).start()
-    elif open_browser:
-        webbrowser.open(SERVER.url)
-    return SERVER
-
-
 # --------------------------------------------------------------------------- #
+# Avvio: un solo netgraph per file (lock), web o shell in primo piano
+# --------------------------------------------------------------------------- #
+class InstanceLock:
+    """flock su un file in $XDG_RUNTIME_DIR legato al percorso dell'XML: si libera da
+    solo anche se il processo muore. Su sistemi senza fcntl non blocca nulla."""
+
+    def __init__(self, path: str) -> None:
+        h = hashlib.sha1(path.encode()).hexdigest()[:16]
+        self.file = os.path.join(self._private_dir(), f"netgraph-{h}.lock")
+        self.fh = None
+
+    @staticmethod
+    def _private_dir() -> str:
+        """Cartella leggibile solo dall'utente: il lock contiene l'URL con il token.
+        $XDG_RUNTIME_DIR se è nostra e privata, altrimenti ~/.cache/netgraph/run (0700);
+        mai /tmp, dove un altro utente potrebbe creare il file in anticipo."""
+        rt = os.environ.get("XDG_RUNTIME_DIR")
+        if rt and hasattr(os, "getuid"):
+            with contextlib.suppress(OSError):
+                st = os.stat(rt)
+                if st.st_uid == os.getuid() and not st.st_mode & 0o077:
+                    return rt
+        d = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                         "netgraph", "run")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(d, 0o700)
+        return d
+
+    def acquire(self) -> dict | None:
+        """None se acquisito, altrimenti le informazioni su chi lo tiene."""
+        if fcntl is None:
+            return None
+        fd = os.open(self.file, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            os.close(fd)
+            sys.exit(f"{self.file}: file di lock non privato o di un altro utente, rifiuto di usarlo")
+        fh = os.fdopen(fd, "r+", encoding="utf-8")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                info = json.loads(fh.read() or "{}")
+            except ValueError:
+                info = {}
+            fh.close()
+            return info or {"pid": "?"}
+        self.fh = fh
+        self.update()
+        return None
+
+    def update(self, **info: object) -> None:
+        if self.fh:
+            self.fh.seek(0)
+            self.fh.truncate()
+            json.dump({"pid": os.getpid(), **info}, self.fh)
+            self.fh.flush()
+
+    def release(self) -> None:
+        if self.fh:
+            with contextlib.suppress(OSError):
+                os.remove(self.file)
+            self.fh.close()
+            self.fh = None
+
+
+def serve(srv: "WebServer") -> None:
+    """Serve fino a Ctrl-C/SIGTERM; prima di uscire attende un eventuale salvataggio in corso."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        srv.httpd.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        with contextlib.suppress(Busy):
+            with HUB.hold(timeout=5):
+                pass
+        if PTY:
+            PTY.shutdown()
+        srv.httpd.server_close()
+
+
 def main(argv: list[str] | None = None) -> None:
-    global USE_COLOR
+    global USE_COLOR, PTY
     ap = argparse.ArgumentParser(
-        description="Inventario dell'infrastruttura come grafo gerarchico (XML).")
+        description="Inventario dell'infrastruttura come grafo gerarchico (XML). "
+                    "Senza opzioni avvia la vista web; con --shell la riga di comando.")
     ap.add_argument("--file", "-f", required=True, help="file XML del grafo (creato se assente)")
+    ap.add_argument("--shell", action="store_true",
+                    help="shell del grafo nel terminale invece della vista web")
     ap.add_argument("--summary", "-s", action="store_true", help="dashboard + grafo ed esce")
     ap.add_argument("--depth", "-d", type=int, help="profondità massima del grafo nel summary")
     ap.add_argument("--name", help="nome dell'infrastruttura (solo per un file nuovo)")
     ap.add_argument("--no-color", action="store_true", help="disattiva i colori ANSI")
-    ap.add_argument("--web", "-w", action="store_true", help=argparse.SUPPRESS)  # compatibilità
     ap.add_argument("--port", type=int, default=DEFAULT_PORT,
-                    help=f"porta del server web (default {DEFAULT_PORT}, se occupata usa la successiva)")
+                    help=f"vista web: porta (default {DEFAULT_PORT}, se occupata usa la successiva)")
     ap.add_argument("--no-browser", action="store_true",
-                    help="non apre il browser, stampa solo l'URL")
+                    help="vista web: non apre il browser, stampa solo l'URL")
+    ap.add_argument("--no-terminal", action="store_true",
+                    help="vista web: disattiva il terminale di sistema nella pagina")
     args = ap.parse_args(argv)
     if args.no_color:
         USE_COLOR = False
+    path = os.path.abspath(args.file)
 
     try:
-        root = load(args.file, args.name)
+        root = load(path, args.name)
     except (ET.ParseError, ValueError) as e:
         sys.exit(f"errore nella lettura di {args.file}: {e}")
 
     if args.summary:
-        if not os.path.exists(args.file):
+        if not os.path.exists(path):
             sys.exit(f"{args.file} non esiste")
         print("\n".join(summary(root, args.file, args.depth)))
         return
 
-    srv = start_web(root, args.file, args.port, open_browser=not args.no_browser)
-    print(c("vista web: ", "1;32") + srv.url, flush=True)
-    if not sys.stdin.isatty():
-        # avviato in background / senza terminale: solo server
-        print("server in esecuzione, Ctrl-C per terminare", flush=True)
-        try:
-            while True:
-                time.sleep(3600)
-        except KeyboardInterrupt:
-            print()
-        return
-
+    lock = InstanceLock(path)
+    if (holder := lock.acquire()) is not None:
+        where = (f"vista web {holder['url']}" if holder.get("url")
+                 else "shell" if holder.get("mode") == "shell" else "un altro netgraph")
+        sys.exit(f"{args.file} è già aperto (pid {holder.get('pid', '?')}, {where}): "
+                 "chiudilo prima di aprirlo di nuovo")
     try:
-        Shell(root, args.file).cmdloop()
-    except KeyboardInterrupt:
-        print()
+        if args.shell:
+            lock.update(mode="shell")
+            with contextlib.suppress(KeyboardInterrupt):
+                CliShell(root, path).cmdloop()
+            return
+
+        if not args.no_terminal and pty is not None:
+            PTY = PtySession()
+        try:
+            srv = WebServer(root, path, args.port)
+        except OSError as e:
+            sys.exit(f"impossibile avviare il server: {e}")
+        lock.update(mode="web", url=srv.url)
+        print(c("vista web: ", "1;32") + srv.url, flush=True)
+        print(c("Ctrl-C per terminare", "2"), flush=True)
+        if not args.no_browser:
+            threading.Timer(0.3, webbrowser.open, (srv.url,)).start()
+        serve(srv)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":
