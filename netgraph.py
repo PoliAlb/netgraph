@@ -18,16 +18,28 @@ In entrambe le modalità il programma resta in primo piano nel terminale:
   terminale web (lettura e scrittura), cronologia e completamento con Tab; 'exit' o
   Ctrl-D esce. Non parte nessun server.
 
+Ogni nodo ha un genitore principale (che ne dà il percorso) e può essere collegato con
+'ln' anche sotto altri nodi: resta un solo oggetto con più genitori (es. un IP sotto
+l'host e sotto il record DNS, uno switch con due uplink). Nel file sono <link ref="id"/>.
+
 Uno stesso file può essere aperto da un solo netgraph alla volta (lock in
 $XDG_RUNTIME_DIR, niente file accanto all'XML): un secondo avvio indica chi lo
 tiene aperto ed esce.
 
-La pagina mostra il grafo interattivo, i dettagli dei nodi, la dashboard e due
-terminali affiancati: a sinistra quello del grafo ('help' per i comandi), a destra
-un vero terminale (PTY) sulla macchina che esegue netgraph, con la shell dell'utente
-che l'ha avviato: vim, htop, ssh, sudo ecc. funzionano. La sessione sopravvive al
-ricaricamento della pagina ed è condivisa tra le schede (solo POSIX; --no-terminal
-la disattiva). Il server ascolta solo su 127.0.0.1 ed è protetto da token, ma non va
+La pagina mostra il grafo interattivo, i dettagli dei nodi, la dashboard e un vero
+terminale (PTY) sulla macchina che esegue netgraph, con la shell dell'utente che l'ha
+avviato: vim, htop, ssh, sudo ecc. funzionano. La sessione sopravvive al ricaricamento
+della pagina ed è condivisa tra le schede (solo POSIX; --no-terminal la disattiva).
+
+Nel terminale (bash e zsh, senza toccare i loro rc) il grafo si usa con 'ng':
+  ng ls /Rack · ng ego web01 · ng mk … · ng 'cd /Domini && ls'   comandi del grafo
+  ng                                    shell del grafo, Ctrl-D torna a bash/zsh
+  ssh admin@$(ng get web01 ip)          valori nudi da usare nei comandi ('ng help get')
+'ng cd' vale per i comandi successivi dello stesso terminale; clic su un nodo = cd lì,
+Ctrl+clic (o Alt+clic, clic centrale) scrive al cursore il valore del nodo (IP, FQDN…).
+Tab completa i percorsi del grafo. Da un altro terminale locale, con la vista web aperta:
+  alias ng='python3 /percorso/netgraph.py --ng'   (in ~/.bashrc; più grafi: NETGRAPH_FILE=…)
+In --shell, '!comando' esegue un comando di sistema. Il server ascolta solo su 127.0.0.1 ed è protetto da token, ma non va
 mai esposto in rete.
 
 L'emulatore nel browser è xterm.js: al primo uso netgraph scarica i pacchetti npm
@@ -81,7 +93,7 @@ try:
 except ImportError:                    # es. Windows senza pyreadline3
     readline = None  # type: ignore[assignment]
 
-FORMAT_VERSION = "1"
+FORMAT_VERSION = "2"                   # 2: <link ref="id"/> per i genitori aggiuntivi
 DEFAULT_PORT = 8765
 HISTORY_FILE = os.path.expanduser("~/.netgraph_history")
 
@@ -401,8 +413,10 @@ class Node:
         self.attrs: dict[str, str] = dict(attrs or {})
         self.id = id_ or uuid.uuid4().hex[:12]
         self.created = created or dt.datetime.now().isoformat(timespec="seconds")
-        self.parent: Node | None = None
+        self.parent: Node | None = None          # genitore principale: dà il percorso
         self.children: list[Node] = []
+        self.links: list[Node] = []              # figli collegati (il loro genitore è altrove)
+        self.xparents: list[Node] = []           # genitori aggiuntivi (inverso di links)
 
     def add(self, child: "Node") -> "Node":
         child.parent = self
@@ -414,8 +428,71 @@ class Node:
             self.parent.children.remove(self)
             self.parent = None
 
+    def link(self, child: "Node") -> None:
+        self.links.append(child)
+        child.xparents.append(self)
+
+    def unlink(self, child: "Node") -> None:
+        self.links.remove(child)
+        child.xparents.remove(self)
+
+    def purge_links(self) -> list["Node"]:
+        """Toglie tutti i collegamenti da e verso il sottoalbero (prima di eliminarlo).
+        Restituisce i genitori esterni che perdono un collegamento."""
+        sub = set(self.walk())
+        lost: list[Node] = []
+        for n in sub:
+            for p in list(n.xparents):
+                p.unlink(n)
+                if p not in sub:
+                    lost.append(p)
+            for t in list(n.links):
+                n.unlink(t)
+        return lost
+
     def child(self, name: str) -> "Node | None":
-        return next((ch for ch in self.children if ch.name == name), None)
+        """Figlio diretto o collegato con quel nome (i nomi sono unici tra entrambi)."""
+        return next((ch for ch in (*self.children, *self.links) if ch.name == name), None)
+
+    def all_parents(self) -> list["Node"]:
+        return ([self.parent] if self.parent else []) + self.xparents
+
+    def all_ancestors(self) -> Iterator["Node"]:
+        """Antenati seguendo anche i collegamenti (in ampiezza, senza ripetizioni)."""
+        seen: set[int] = {id(self)}
+        todo = self.all_parents()
+        while todo:
+            n = todo.pop(0)
+            if id(n) in seen:
+                continue
+            seen.add(id(n))
+            yield n
+            todo += n.all_parents()
+
+    def reachable(self) -> Iterator["Node"]:
+        """Il nodo e tutto ciò che sta sotto, seguendo anche i collegamenti (senza ripetizioni)."""
+        seen: set[int] = set()
+        todo = [self]
+        while todo:
+            n = todo.pop()
+            if id(n) in seen:
+                continue
+            seen.add(id(n))
+            yield n
+            todo += reversed(n.children + n.links)
+
+    def reaches(self, other: "Node") -> bool:
+        """True se 'other' è raggiungibile da qui scendendo per figli e collegamenti."""
+        seen: set[int] = set()
+        todo = [self]
+        while todo:
+            n = todo.pop()
+            if n is other:
+                return True
+            if id(n) not in seen:
+                seen.add(id(n))
+                todo += n.children + n.links
+        return False
 
     def walk(self) -> Iterator["Node"]:
         yield self
@@ -458,6 +535,8 @@ class Hub:
         self._owner: int | None = None
         self.cond = threading.Condition()
         self.version = secrets.randbelow(1 << 30)
+        self.cseq = 0                       # cambia quando cambia la cwd della sessione "pty"
+        self.sessions: dict[str, str] = {}  # sessione (terminale) → cwd nel grafo
 
     @contextlib.contextmanager
     def hold(self, timeout: float = -1):
@@ -475,10 +554,27 @@ class Hub:
             self.version += 1
             self.cond.notify_all()
 
-    def wait(self, seen: str, timeout: float) -> int:
+    def wait(self, seen: str, seen_c: str, timeout: float) -> tuple[int, int]:
         with self.cond:
-            self.cond.wait_for(lambda: str(self.version) != seen, timeout)
-            return self.version
+            self.cond.wait_for(lambda: str(self.version) != seen or str(self.cseq) != seen_c,
+                               timeout)
+            return self.version, self.cseq
+
+    def get_cwd(self, session: str) -> str:
+        with self.cond:
+            return self.sessions.get(session, "/")
+
+    def set_cwd(self, session: str, path: str) -> None:
+        with self.cond:
+            if self.sessions.get(session, "/") == path:
+                return
+            self.sessions.pop(session, None)
+            self.sessions[session] = path
+            while len(self.sessions) > 500:          # sessioni di terminali ormai chiusi
+                self.sessions.pop(next(iter(self.sessions)))
+            if session == "pty":
+                self.cseq += 1
+                self.cond.notify_all()
 
 
 HUB = Hub()
@@ -494,9 +590,15 @@ def load(path: str, default_name: str | None = None) -> Node:
     r = tree.getroot()
     if r.tag != "netgraph":
         raise ValueError("radice XML diversa da <netgraph>")
+    ver = r.get("version", "1")
+    if not ver.isdigit() or int(ver) > int(FORMAT_VERSION):
+        raise ValueError(f"formato {ver} più recente di quello supportato ({FORMAT_VERSION}): "
+                         "aggiorna netgraph")
     root = Node(r.get("name", "Infrastruttura"), "root", id_="root", created=r.get("created"))
+    pending: list[tuple[Node, str]] = []
 
     def rec(el: ET.Element, parent: Node) -> None:
+        pending.extend((parent, le.get("ref", "")) for le in el.findall("link"))
         for ne in el.findall("node"):
             attrs = {a.get("k"): (a.text or "") for a in ne.findall("attr") if a.get("k")}
             n = parent.add(Node(ne.get("name", "?"), ne.get("type", "gruppo"), attrs,
@@ -504,6 +606,15 @@ def load(path: str, default_name: str | None = None) -> Node:
             rec(ne, n)
 
     rec(r, root)
+    by_id = {n.id: n for n in root.walk()}
+    for parent, ref in pending:                  # i collegamenti si risolvono a grafo completo
+        t = by_id.get(ref)
+        if t is None or t is parent or t.type == "root" or t.parent is parent \
+                or parent in t.xparents or parent.child(t.name):
+            print(f"{path}: collegamento non valido ignorato ({parent.path} → id {ref})",
+                  file=sys.stderr)
+            continue
+        parent.link(t)
     return root
 
 
@@ -513,6 +624,8 @@ def save(root: Node, path: str) -> None:
                    saved=dt.datetime.now().isoformat(timespec="seconds"))
 
     def rec(n: Node, el: ET.Element) -> None:
+        for t in n.links:
+            ET.SubElement(el, "link", ref=t.id, name=t.name)   # name: solo leggibilità
         for ch in n.children:
             ce = ET.SubElement(el, "node", id=ch.id, type=ch.type, name=ch.name,
                                created=ch.created)
@@ -585,9 +698,14 @@ def render_tree(node: Node, max_depth: int | None = None) -> list[str]:
     out = [label(node)]
 
     def rec(n: Node, prefix: str, depth: int) -> None:
-        for i, ch in enumerate(n.children):
-            last = i == len(n.children) - 1
-            out.append(prefix + ("└─" if last else "├─") + link(n, ch) + label(ch))
+        items = [(ch, False) for ch in n.children] + [(t, True) for t in n.links]
+        for i, (ch, linked) in enumerate(items):
+            last = i == len(items) - 1
+            head = prefix + ("└─" if last else "├─") + link(n, ch)
+            if linked:                           # foglia: il sottoalbero sta sotto il genitore principale
+                out.append(head + c("↪ ", "35") + label(ch) + c(f"  → {ch.path}", "2"))
+                continue
+            out.append(head + label(ch))
             nxt = prefix + ("   " if last else "│  ")
             if ch.children:
                 if max_depth is not None and depth + 1 >= max_depth:
@@ -614,6 +732,11 @@ def render_ego(node: Node, depth: int = 2) -> list[str]:
         out += [pad + line for line in focus[1:]]
     else:
         out += focus
+    if node.xparents:
+        out.append("")
+        out.append(c("↪ collegato anche sotto:", "35"))
+        out += [f"   {p.path}  " + c(f"({edge_label(p.type, node.type) or '-'})", "2;3")
+                for p in node.xparents]
 
     # stesso oggetto presente altrove nel grafo (es. IP sotto host e sotto dominio)
     if node.type not in NO_TWINS:
@@ -638,18 +761,24 @@ def bar(v: int, vmax: int, width: int = 10) -> str:
     return c("█" * full, "36") + c("░" * (width - full), "2")
 
 
-def nearest(n: Node, types: tuple[str, ...]) -> Node | None:
-    return next((a for a in n.ancestors() if a.type in types), None)
+def nearest(n: Node, types: tuple[str, ...], links: bool = False) -> Node | None:
+    """Primo antenato di uno dei tipi dati; con links=True segue anche i genitori aggiuntivi."""
+    return next((a for a in (n.all_ancestors() if links else n.ancestors())
+                 if a.type in types), None)
 
 
 def analyze(root: Node) -> dict:
     nodes = [n for n in root.walk() if n.type != "root"]
     by_type = Counter(n.type for n in nodes)
 
+    # proprietari di un IP: l'host/server/apparato più vicino lungo ciascun genitore
+    # (un IP collegato sotto due host diversi è un conflitto come due nodi omonimi)
     ip_owners: dict[str, dict[str, Node]] = defaultdict(dict)
     for n in nodes:
-        if n.type == "ip" and (o := nearest(n, HOSTLIKE)):
-            ip_owners[n.name][o.id] = o
+        if n.type == "ip":
+            for p in n.all_parents():
+                if o := (p if p.type in HOSTLIKE else nearest(p, HOSTLIKE)):
+                    ip_owners[n.name][o.id] = o
     conflicts = {ip: list(o.values()) for ip, o in ip_owners.items() if len(o) > 1}
 
     sw: dict[str, list[str]] = defaultdict(list)
@@ -675,10 +804,11 @@ def analyze(root: Node) -> dict:
         "software": sw,
         "conflicts": conflicts,
         "host_no_ip": [n for n in nodes if n.type in ("host", "server")
-                       and not any(d.type == "ip" for d in n.walk())],
+                       and not any(x.type == "ip" for d in n.walk() for x in (d, *d.links))],
         "host_unassigned": [n for n in nodes if n.type == "host"
-                            and not nearest(n, ("dipendente",))],
-        "emp_no_asset": [n for n in nodes if n.type == "dipendente" and not n.children],
+                            and not nearest(n, ("dipendente",), links=True)],
+        "emp_no_asset": [n for n in nodes if n.type == "dipendente"
+                         and not n.children and not n.links],
         "sw_multi": [k for k, v in sw.items() if len(set(v)) > 1],
         "expiring": expiring,
         "ports": Counter(n.attrs.get("servizio") or "?" for n in nodes if n.type == "porta"),
@@ -692,7 +822,7 @@ def analyze(root: Node) -> dict:
         "social_noowner": [n for n in nodes if n.type == "social"
                            and n.attrs.get("stato") != "dismesso"
                            and not n.attrs.get("responsabile")
-                           and not nearest(n, ("dipendente",))],
+                           and not nearest(n, ("dipendente",), links=True)],
         "port_clear": [n for n in nodes if n.type == "porta"
                        and n.attrs.get("servizio") in CLEARTEXT and n.attrs.get("tls") != "si"],
     }
@@ -864,8 +994,8 @@ def split_args(tokens: list[str]) -> tuple[list[str], dict[str, str]]:
 
 HELP_GROUPS = (
     ("Navigazione", ("ls", "cd", "pwd", "tree", "ego", "find")),
-    ("Consultazione", ("show", "types", "summary")),
-    ("Modifica", ("mk", "porte", "edit", "rename", "mv", "chtype", "rm", "save")),
+    ("Consultazione", ("show", "get", "types", "summary")),
+    ("Modifica", ("mk", "porte", "edit", "rename", "mv", "ln", "unlink", "chtype", "rm", "save")),
 )
 
 
@@ -874,14 +1004,19 @@ class Shell(cmd.Cmd):
     richiesta e scrive l'output su `stdout`."""
 
     def __init__(self, root: Node, path: str,
-                 stdout: io.TextIOBase | None = None, start_path: str | None = None):
+                 stdout: io.TextIOBase | None = None, start_path: str | None = None,
+                 stderr: io.TextIOBase | None = None):
         super().__init__(stdout=stdout)
+        self.errout = stderr or sys.stderr     # errori a parte: $(ng get …) riceve solo i valori
         self.root, self.path, self.cwd = root, path, root
         self.start_path = start_path
         self.want_exit = False      # solo shell da terminale: exit / Ctrl-D
 
     def out(self, *parts: object, end: str = "\n") -> None:
         print(*parts, file=self.stdout, end=end)
+
+    def err(self, msg: str) -> None:
+        print(msg, file=self.errout)
 
     # --- infrastruttura cmd ------------------------------------------------
     def onecmd(self, line: str) -> bool:
@@ -905,7 +1040,7 @@ class Shell(cmd.Cmd):
                     ok = self._run1(part)
                 self.ok = ok
         except Busy:
-            self.out(c("il grafo è occupato, riprova", "33"))
+            self.err(c("il grafo è occupato, riprova", "33"))
         return self.want_exit
 
     def _run1(self, line: str) -> bool:
@@ -917,10 +1052,10 @@ class Shell(cmd.Cmd):
                 self.want_exit = True
             return True
         except (ShellError, ValueError) as e:
-            self.out(c(f"errore: {e}", "31"))
+            self.err(c(f"errore: {e}", "31"))
         except Exception as e:                      # bug: non far cadere la richiesta
             traceback.print_exc()                   # a video, nel terminale di netgraph
-            self.out(c(f"errore interno: {e!r}", "31"))
+            self.err(c(f"errore interno: {e!r}", "31"))
         return False
 
     def emptyline(self) -> bool:
@@ -930,21 +1065,36 @@ class Shell(cmd.Cmd):
         raise ShellError(f"comando sconosciuto: {line.split()[0]} — 'help' per l'elenco")
 
     # --- helper -------------------------------------------------------------
-    def resolve(self, p: str | None) -> Node:
+    def locate(self, p: str | None) -> tuple[Node, Node | None]:
+        """Risolve un percorso. Restituisce (nodo, genitore) dove genitore è il nodo da cui
+        si è arrivati tramite un collegamento nell'ultimo passo, altrimenti None.
+        I collegamenti si attraversano come directory; '..' torna sempre al genitore
+        principale (come 'cd -P' sui symlink)."""
         if not p:
-            return self.cwd
+            return self.cwd, None
         node = self.root if p.startswith("/") else self.cwd
+        via: Node | None = None
         for part in p.split("/"):
             if part in ("", "."):
                 continue
             if part == "..":
-                node = node.parent or node
+                node, via = node.parent or node, None
                 continue
             nxt = node.child(part)
             if nxt is None:
                 raise ShellError(f"nodo non trovato: {p}")
+            via = node if nxt.parent is not node else None
             node = nxt
-        return node
+        return node, via
+
+    def resolve(self, p: str | None) -> Node:
+        return self.locate(p)[0]
+
+    def check_name_free(self, node: Node, name: str) -> None:
+        """Il nome deve restare unico sotto ogni genitore (principale e collegati)."""
+        for p in node.all_parents():
+            if p.child(name) not in (None, node):
+                raise ShellError(f"esiste già '{name}' in {p.path}")
 
     def commit(self) -> None:
         save(self.root, self.path)
@@ -979,18 +1129,21 @@ class Shell(cmd.Cmd):
         long = "-l" in pos
         pos = [p for p in pos if p != "-l"]
         node = self.resolve(pos[0] if pos else None)
-        if not node.children:
+        if not node.children and not node.links:
             self.out(c("(nessun figlio)", "2"))
             return
-        for ch in node.children:
+        for ch in (*node.children, *node.links):
             n = ch.descendants_count()
             extra = c(f"  [{n}]", "2") if n else ""
+            linked = ch.parent is not node
+            mark = c("↪ ", "35") if linked else ""
+            where = c(f"  → {ch.path}", "2") if linked else ""
             if long:
                 e = edge_label(node.type, ch.type) or "-"
-                self.out(f"{c(ch.id, '2')} {c(f'{e:<10}', '2;3')} {label(ch)}{extra}"
-                         f"  {c(ch.created, '2')}")
+                self.out(f"{c(ch.id, '2')} {c(f'{e:<10}', '2;3')} {mark}{label(ch)}{extra}"
+                         f"  {c(ch.created, '2')}{where}")
             else:
-                self.out(label(ch) + extra)
+                self.out(mark + label(ch) + extra + where)
 
     def do_cd(self, line: str) -> None:
         """cd [percorso] — seleziona un nodo (senza argomenti: radice). Supporta .. e /."""
@@ -1100,8 +1253,7 @@ class Shell(cmd.Cmd):
         else:
             kv: dict[str, str] = {}
             new = normalize_name(node.type, pos[1], kv)
-            if node.parent and node.parent.child(new) not in (None, node):
-                raise ShellError(f"esiste già '{new}' in {node.parent.path}")
+            self.check_name_free(node, new)
             node.name = new
             if "prefisso" in kv:
                 node.attrs["prefisso"] = TYPES["ip"].fields[0].check(kv["prefisso"])
@@ -1111,6 +1263,8 @@ class Shell(cmd.Cmd):
     def do_mv(self, line: str) -> None:
         """mv <percorso> <nuovo_padre> — sposta un nodo (con tutto il sottoalbero) sotto un altro.
         Il secondo argomento è il padre di destinazione, non un nuovo nome (per quello: rename).
+        Se la destinazione era già collegata al nodo, diventa il suo genitore principale
+        (il vecchio genitore principale non resta collegato: usa ln per tenerlo).
         Es.: mv /Domini/metis.it /Sede-Milano/web01
              mv web01/www.metis.it ../Domini"""
         pos = shlex.split(line)
@@ -1119,14 +1273,68 @@ class Shell(cmd.Cmd):
         src, dst = self.resolve(pos[0]), self.resolve(pos[1])
         if src.type == "root":
             raise ShellError("impossibile spostare la radice")
-        if dst is src or src in dst.ancestors():
-            raise ShellError("destinazione interna al nodo da spostare")
-        if dst.child(src.name):
+        if src.reaches(dst):
+            raise ShellError("destinazione interna al nodo da spostare (o raggiungibile da "
+                             "esso tramite collegamenti): si creerebbe un ciclo")
+        if dst.child(src.name) not in (None, src):
             raise ShellError(f"esiste già '{src.name}' in {dst.path}")
+        if src.parent is dst:
+            raise ShellError(f"'{src.name}' è già sotto {dst.path}")
+        promoted = src in dst.links
+        if promoted:
+            dst.unlink(src)
         src.detach()
         dst.add(src)
         self.commit()
-        self.out(c("✓ spostato ", "32") + src.path)
+        self.out(c("✓ spostato ", "32") + src.path
+                 + (c("  (era collegato: ora è il genitore principale)", "2") if promoted else ""))
+
+    def do_ln(self, line: str) -> None:
+        """ln <percorso> [genitore] — collega un nodo esistente anche sotto un altro genitore.
+        Il nodo resta uno solo (stessi campi, stesso sottoalbero), raggiungibile da tutti i
+        suoi genitori; il percorso mostrato resta quello del genitore principale.
+        Senza genitore vale il nodo selezionato. Tolto con unlink (o rm sul collegamento).
+        Es.: ln /Sede-Milano/web01/10.0.10.14 /Domini/www.metis.it    (record A)
+             ln /Rack-A/SW-ACC-02 /Rack-A/SW-CORE-02                    (uplink ridondato)
+             cd /Persone/m.rossi ; ln /Sede-Milano/pc-042               (host condiviso)"""
+        pos = shlex.split(line)
+        if len(pos) not in (1, 2):
+            raise ShellError("uso: ln <percorso> [genitore]")
+        node = self.resolve(pos[0])
+        parent = self.resolve(pos[1]) if len(pos) == 2 else self.cwd
+        if node.type == "root":
+            raise ShellError("la radice non può avere genitori")
+        if node.parent is parent or node in parent.links:
+            raise ShellError(f"'{node.name}' è già sotto {parent.path}")
+        if node.reaches(parent):
+            raise ShellError(f"{parent.path} è dentro (o raggiungibile da) '{node.name}': "
+                             "si creerebbe un ciclo")
+        if parent.child(node.name):
+            raise ShellError(f"esiste già '{node.name}' in {parent.path}")
+        parent.link(node)
+        self.commit()
+        e = edge_label(parent.type, node.type)
+        self.out(c("✓ collegato ", "32") + label(node) + c(f"  sotto {parent.path}"
+                 + (f" ({e})" if e else ""), "2"))
+        if parent.type in ("porta",) or node.type in CONTAINERS:
+            self.out(c(f"nota: collegare un {node.type} sotto un {parent.type} è insolito", "33"))
+
+    def do_unlink(self, line: str) -> None:
+        """unlink <genitore>/<nome> — toglie un collegamento creato con ln; il nodo resta.
+        Il percorso deve passare per il collegamento, es. unlink /Domini/www.metis.it/10.0.10.14"""
+        pos = shlex.split(line)
+        if len(pos) != 1:
+            raise ShellError("uso: unlink <genitore>/<nome>")
+        node, via = self.locate(pos[0])
+        if via is None:
+            raise ShellError(f"{pos[0]} non è un collegamento ma il percorso principale "
+                             f"di '{node.name}' (per eliminarlo: rm)")
+        self._unlink(via, node)
+
+    def _unlink(self, parent: Node, node: Node) -> None:
+        parent.unlink(node)                      # il nodo esiste ancora: cwd resta valida
+        self.commit()
+        self.out(c("✓ collegamento rimosso ", "32") + c(f"{parent.path} ↛ ", "2") + node.path)
 
     def do_chtype(self, line: str) -> None:
         """chtype <percorso> <tipo> [campo=valore ...] — cambia il tipo di un nodo (es. gruppo → sede).
@@ -1145,8 +1353,7 @@ class Shell(cmd.Cmd):
         if type_key == node.type and not kv:
             raise ShellError(f"'{node.name}' è già di tipo {type_key}")
         name = normalize_name(type_key, node.name, kv)
-        if node.parent and node.parent.child(name) not in (None, node):
-            raise ShellError(f"esiste già '{name}' in {node.parent.path}")
+        self.check_name_free(node, name)
         t = TYPES[type_key]
         known = {f.key for f in t.fields}
         attrs = self.fill(t, kv, node.attrs)
@@ -1159,13 +1366,18 @@ class Shell(cmd.Cmd):
             self.out(c(f"  campi fuori schema mantenuti: {', '.join(extra)}", "2"))
 
     def do_rm(self, line: str) -> None:
-        """rm [-r] <percorso> — elimina un nodo; -r per nodi con figli (la pagina chiede conferma)."""
+        """rm [-r] <percorso> — elimina un nodo; -r per nodi con figli (la pagina chiede conferma).
+        Sul percorso principale elimina il nodo ovunque (anche dai genitori collegati);
+        su un percorso che passa per un collegamento toglie solo il collegamento (= unlink)."""
         tokens = shlex.split(line)
         rec = "-r" in tokens or "-rf" in tokens
         pos = [t for t in tokens if t not in ("-r", "-f", "-rf")]
         if len(pos) != 1:
             raise ShellError("uso: rm [-r] [-f] <percorso>")
-        node = self.resolve(pos[0])
+        node, via = self.locate(pos[0])
+        if via is not None:
+            self._unlink(via, node)
+            return
         if node.type == "root":
             raise ShellError("impossibile eliminare la radice")
         n = node.descendants_count()
@@ -1173,9 +1385,13 @@ class Shell(cmd.Cmd):
             raise ShellError(f"'{node.name}' ha {n} discendenti: usa rm -r")
         if self.cwd is node or node in self.cwd.ancestors():
             self.cwd = node.parent  # type: ignore[assignment]
+        lost = node.purge_links()
         node.detach()
         self.commit()
         self.out(c(f"✓ eliminati {n + 1} nodi", "32"))
+        if lost:
+            self.out(c("  rimossi anche i collegamenti da: "
+                       + ", ".join(dict.fromkeys(p.path for p in lost)), "2"))
 
     # --- comandi: visualizzazione -------------------------------------------
     def do_show(self, line: str) -> None:
@@ -1185,6 +1401,9 @@ class Shell(cmd.Cmd):
         self.out(label(node))
         meta = [("percorso", node.path), ("id", node.id), ("tipo", node.type),
                 ("creato", node.created), ("discendenti", str(node.descendants_count()))]
+        meta += [("collegato sotto", p.path) for p in node.xparents]
+        if node.links:
+            meta.append(("collegati qui", ", ".join(t.path for t in node.links)))
         t = TYPES.get(node.type)
         fields = list(t.fields) if t else []
         w = max([24] + [len(f.label) + 2 for f in fields] + [len(k) + 2 for k in node.attrs])
@@ -1248,6 +1467,63 @@ class Shell(cmd.Cmd):
             self.out(f"{label(n)}  {c(n.path, '2')}")
         self.out(c(f"{len(hits)} risultati", "2"))
 
+    def do_get(self, line: str) -> None:
+        """get <nodo> [campo ...] — valori nudi, uno per riga, da usare nella shell.
+        <nodo>: percorso, oppure nome univoco in tutto il grafo (es. web01).
+        Campi: quelli del tipo ('types'), name, path, id, type e, cercando nel sottoalbero
+        compresi i collegamenti: ip, domini, porte (tcp:443 …), nmap (formato -p: 22,443,U:53).
+        Senza campi: il nome.
+        Es.: ssh $(ng get web01 ip | head -1)
+             nmap -p $(ng get web01 nmap) $(ng get web01 ip)
+             ng get /Domini/metis.it scadenza registrar"""
+        pos = shlex.split(line)
+        if not pos:
+            raise ShellError("uso: get <nodo> [campo …]")
+        try:
+            node = self.resolve(pos[0])
+        except ShellError:
+            hits = [n for n in self.root.walk() if n.name == pos[0] and n.type != "root"]
+            if len(hits) != 1:
+                raise ShellError(f"nodo non trovato: {pos[0]}" if not hits else
+                                 f"'{pos[0]}' è ambiguo: " + ", ".join(n.path for n in hits)) from None
+            node = hits[0]
+        t = TYPES.get(node.type)
+        schema = {f.key for f in t.fields} if t else set()
+
+        def under(kind: str) -> list[str]:
+            return list(dict.fromkeys(n.name for n in node.reachable() if n.type == kind))
+
+        out: list[str] = []
+        for f in pos[1:] or ["name"]:
+            if f in schema or f in node.attrs:          # i campi del tipo hanno la precedenza
+                if not node.attrs.get(f):
+                    raise ShellError(f"{node.path}: campo '{f}' vuoto")
+                out.append(node.attrs[f])
+            elif f in ("name", "path", "id", "type"):
+                out.append({"name": node.name, "path": node.path, "id": node.id,
+                            "type": node.type}[f])
+            elif f in ("ip", "domini", "porte", "nmap"):
+                vals = under({"ip": "ip", "domini": "dominio"}.get(f, "porta"))
+                if not vals:
+                    raise ShellError(f"{node.path}: nessun {f} nel sottoalbero")
+                if f == "nmap":
+                    by: dict[str, list[str]] = defaultdict(list)
+                    for v in vals:
+                        proto, _, num = v.partition(":")
+                        by[proto].append(num)
+                    if set(by) == {"tcp"}:
+                        out.append(",".join(by["tcp"]))
+                    else:
+                        out.append(",".join(f"{p[0].upper()}:{','.join(by[p])}"
+                                            for p in ("tcp", "udp", "sctp") if p in by))
+                else:
+                    out += vals
+            else:
+                raise ShellError(f"campo sconosciuto '{f}' (campi di {node.type}: "
+                                 f"{', '.join(sorted(schema)) or '-'}; "
+                                 "oppure name path id type ip domini porte nmap)")
+        self.out("\n".join(out))
+
     def do_summary(self, line: str) -> None:
         """summary [-d N] — dashboard e grafo completo."""
         tokens = shlex.split(line)
@@ -1306,10 +1582,11 @@ class Shell(cmd.Cmd):
             node = self.resolve(head or None)
         except ShellError:
             return []
-        return [head + ch.name for ch in node.children if ch.name.startswith(base)]
+        return [head + ch.name for ch in (*node.children, *node.links) if ch.name.startswith(base)]
 
     complete_cd = complete_ls = complete_show = complete_cat = complete_info = _complete_path
     complete_edit = complete_rename = complete_mv = complete_rm = _complete_path
+    complete_ln = complete_unlink = complete_get = _complete_path
     complete_tree = complete_ego = complete_porte = _complete_path
 
     def complete_chtype(self, text: str, line: str, begidx: int, endidx: int) -> list[str]:
@@ -1365,6 +1642,11 @@ class CliShell(Shell):
         """exit — esce dalla shell (anche quit o Ctrl-D)."""
         return True
 
+    def do_shell(self, line: str) -> None:
+        """!comando — esegue un comando di sistema senza uscire (es. !ping 10.0.10.14)."""
+        import subprocess
+        subprocess.call(line, shell=True)
+
     do_quit = do_exit
 
     def do_EOF(self, line: str) -> bool:
@@ -1393,6 +1675,7 @@ def node_json(n: Node, parent: Node | None = None) -> dict:
         "info": short_info(n) if n.type != "root" else "",
         "edge": edge_label(parent.type, n.type) if parent else "",
         "created": n.created, "fields": fields,
+        "links": [{"id": t.id, "edge": edge_label(n.type, t.type)} for t in n.links],
         "children": [node_json(ch, n) for ch in n.children],
     }
 
@@ -1452,7 +1735,7 @@ PAGE = r"""<!doctype html>
   --sans: Inter, "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", sans-serif;
   --mono: "JetBrains Mono", "Fira Code", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --bg:#f3f5fa; --bg2:#e8ecf5; --panel:#ffffff; --line:#dce2ee; --fg:#17203a; --mut:#65708f;
-  --card:#ffffff; --card-b:#d2d9e8; --acc:#4f6bed; --link:#b3bdd4; --xlink:#9333ea;
+  --card:#ffffff; --card-b:#d2d9e8; --acc:#4f6bed; --link:#b3bdd4; --xlink:#9333ea; --twin:#e6ff00;
   --warn:#e11d48; --ok:#16a34a; --amber:#d97706; --dot:#d6dceb; --shadow:0 1px 2px rgba(20,30,60,.08);
   --t-root:#17203a; --t-gruppo:#64748b; --t-sede:#0369a1; --t-porta:#ca8a04; --t-social:#c026d3; --t-dipendente:#d97706; --t-host:#2563eb; --t-server:#9333ea;
   --t-software:#16a34a; --t-rete:#db2777; --t-ip:#0d9488; --t-dominio:#e11d48;
@@ -1516,7 +1799,7 @@ header{grid-area:hdr;display:flex;align-items:center;gap:16px;padding:8px 14px;b
 .node .sub{fill:var(--mut);font-size:11px;font-family:var(--mono) !important}
 .node:hover .card{stroke:var(--c)}
 .node.sel .card{stroke:var(--c);stroke-width:2.2}
-.node.twin .card{stroke:var(--xlink);stroke-width:1.6}
+.node.twin .card{stroke:var(--twin);stroke-width:3;filter:drop-shadow(0 0 4px var(--twin)) drop-shadow(0 0 9px var(--twin))}
 .node.hit .card{stroke:var(--amber);stroke-width:2.2}
 .node.warn .card{stroke:var(--warn);stroke-width:1.8;stroke-dasharray:5 3}
 .node .cwdm{fill:var(--acc);font-size:13px;font-weight:700;dominant-baseline:central;display:none}
@@ -1534,9 +1817,18 @@ header{grid-area:hdr;display:flex;align-items:center;gap:16px;padding:8px 14px;b
 .link.dim,.elbl.dim{opacity:.15}
 .elbl{fill:var(--mut);font-size:10.5px;font-style:italic;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
 .nolabels .elbl{display:none}
-.xlink{fill:none;stroke:var(--xlink);stroke-width:1.3;stroke-dasharray:5 4;opacity:.5}
-.xlink.hl{opacity:1;stroke-width:2.2}
-.noxlinks .xlink{display:none}
+.plink{fill:none;stroke:var(--acc);stroke-width:1.4;stroke-dasharray:7 3;opacity:.55}
+.plink.hl{opacity:1;stroke-width:2.2}
+.plink.dim,.plbl.dim{opacity:.12}
+.plbl{fill:var(--acc);font-size:10.5px;font-style:italic;text-anchor:middle;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+.nolabels .plbl{display:none}
+.nolinks .plink,.nolinks .plbl{display:none}
+.kid.lnk{border-style:dashed}
+.par{display:flex;align-items:center;gap:6px}
+.par .twinp{flex:1;color:var(--acc)}
+.par .twinp.main{color:var(--fg)}
+.par button.ux{color:var(--mut);padding:2px 7px}
+.par button.ux:hover{color:var(--warn)}
 
 .overlay{position:absolute;z-index:2}
 #markbar{top:12px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:5px 6px 5px 14px;border-radius:99px;background:var(--panel);border:1px solid var(--amber);box-shadow:0 4px 16px rgba(0,0,0,.12);font-size:12px}
@@ -1618,10 +1910,8 @@ dd.extra .fv{font-style:italic}
   border-top:1px solid #1c2540;position:relative;font:12.5px/1.5 var(--mono);color-scheme:dark}
 #term.min{height:34px}
 #term.min .tpanes{display:none}
-.tpanes{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,var(--tsplit,1fr)) 6px minmax(0,1fr)}
+.tpanes{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr)}
 .tpane{display:flex;flex-direction:column;min-width:0;min-height:0}
-#vgrip{cursor:ew-resize;background:#121a30;border-left:1px solid #182038;border-right:1px solid #182038}
-#vgrip:hover{background:#1d2850}
 .ptitle{flex:none;display:flex;align-items:center;gap:8px;height:26px;padding:0 8px 0 14px;font:11px var(--sans);color:#6b76a0;text-transform:uppercase;letter-spacing:.06em}
 .ptitle .sp{flex:1}
 .ptitle button{color:#6b76a0;padding:1px 7px;font-size:11px;text-transform:none;letter-spacing:0}
@@ -1663,8 +1953,6 @@ dd.extra .fv{font-style:italic}
   #meta,.live span{display:none}
   .search{max-width:none}
   header{gap:8px;padding:8px 10px}
-  .tpanes{grid-template-columns:minmax(0,1fr);grid-template-rows:1fr 1fr}
-  #vgrip{display:none}
 }
 </style>
 </head>
@@ -1677,19 +1965,19 @@ dd.extra .fv{font-style:italic}
     <button id="b-exp" title="Espandi tutto">⊞</button>
     <button id="b-col" title="Comprimi al primo livello">⊟</button>
     <button id="b-lbl" class="on" title="Etichette degli archi">ab</button>
-    <button id="b-x" class="on" title="Collegamenti tra occorrenze dello stesso oggetto">⇢</button>
+    <button id="b-ln" class="on" title="Genitori aggiuntivi (ln)">↪</button>
     <button id="b-theme" title="Tema chiaro/scuro">◐</button>
     <button id="b-side" title="Pannello laterale">☰</button>
     <span id="live" class="live off" title="Aggiornamento in tempo reale">● <span>offline</span></span>
   </div>
 </header>
 <main id="stage">
-  <svg id="graph" aria-label="Grafo dell'infrastruttura"><g id="vp"><g id="l-links"></g><g id="l-x"></g><g id="l-lbl"></g><g id="l-nodes"></g></g></svg>
+  <svg id="graph" aria-label="Grafo dell'infrastruttura"><g id="vp"><g id="l-links"></g><g id="l-p"></g><g id="l-lbl"></g><g id="l-nodes"></g></g></svg>
   <div id="markbar" class="overlay" hidden><span id="marktxt"></span><button id="markx" title="Rimuovi evidenziazione">✕</button></div>
   <div id="legend" class="overlay"></div>
   <div id="zoom" class="overlay"><button id="z-in" title="Zoom avanti">+</button><button id="z-out" title="Zoom indietro">−</button></div>
   <div id="tip" hidden></div>
-  <div id="empty" class="overlay" hidden><div><b>Il grafo è vuoto</b>Crea il primo nodo dal terminale qui sotto, ad esempio:<code>mk Milano sede citta=Milano provincia=MI</code></div></div>
+  <div id="empty" class="overlay" hidden><div><b>Il grafo è vuoto</b>Crea il primo nodo dal terminale qui sotto, ad esempio:<code>ng mk Milano sede citta=Milano provincia=MI</code></div></div>
 </main>
 <aside id="side">
   <nav class="tabs"><button data-tab="node" class="on">Nodo</button><button data-tab="dash">Dashboard</button></nav>
@@ -1698,16 +1986,10 @@ dd.extra .fv{font-style:italic}
 </aside>
 <section id="term">
   <div id="grip" title="Trascina per ridimensionare"></div>
-  <div class="thead"><b>Terminali</b><span id="tmini"></span><span class="sp"></span><button id="tmin" title="Mostra/nascondi (Ctrl+`)">▾</button></div>
+  <div class="thead"><b>Terminale</b><span id="tmini"></span><span class="sp"></span><button id="tmin" title="Mostra/nascondi (Ctrl+`)">▾</button></div>
   <div class="tpanes">
-    <div class="tpane" id="pane-g">
-      <div class="ptitle">grafo<span class="sp"></span><button id="tclear" title="Pulisci (Ctrl+L)">pulisci</button></div>
-      <div id="tout"></div>
-      <div class="tin"><span id="tprompt"></span><input id="tin" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="help per i comandi"></div>
-    </div>
-    <div id="vgrip" title="Trascina per ridimensionare"></div>
     <div class="tpane" id="pane-s">
-      <div class="ptitle">sistema <span id="srun" class="run"></span><span class="sp"></span><button id="sreconnect" title="Nuova connessione al terminale">riconnetti</button></div>
+      <div class="ptitle">shell · <code>ng</code> per il grafo <span id="srun" class="run"></span><span class="sp"></span><button id="sreconnect" title="Nuova connessione al terminale">riconnetti</button></div>
       <div id="xterm"></div>
     </div>
   </div>
@@ -1755,19 +2037,19 @@ function clipText(t, f, max) {
 }
 
 /* ---------------- stato ---------------- */
-let G = null, version = null, rootN = null;
+let G = null, version = null, rootN = null, cseq = "";
 let nodes = new Map(), byPath = new Map(), twinGroups = [], warnIds = new Set();
 let collapsed = new Set();
 let selected = null, hovered = null, cwd = "/";
 let mark = null;
 const search = { q: "", hits: [], i: -1 };
 const T = { x: 40, y: 40, k: 1 };
-let vis = [], visSet = new Set(), xPairs = [];
+let vis = [], visSet = new Set(), pPairs = [];
 const els = new Map();
 const ROW = 46, GAPG = 12, GAPX = 92, MAXT = 230;
 
 const svg = $("#graph"), vp = $("#vp"), stage = $("#stage");
-const L = { links: $("#l-links"), x: $("#l-x"), lbl: $("#l-lbl"), nodes: $("#l-nodes") };
+const L = { links: $("#l-links"), p: $("#l-p"), lbl: $("#l-lbl"), nodes: $("#l-nodes") };
 const icon = (n) => (n.type === "root" ? "◉" : (G.types[n.type] || {}).icon || "?");
 const ckey = () => "netgraph:collapsed:" + (G ? G.file : "");
 
@@ -1779,7 +2061,7 @@ function ingest(data) {
   const walk = (o, parent, depth) => {
     const p = old.get(o.id);
     const n = { id: o.id, name: o.name, type: o.type, path: o.path, info: o.info, edge: o.edge,
-      created: o.created, fields: o.fields, parent, depth, kids: [],
+      created: o.created, fields: o.fields, raw: o.links || [], parent, depth, kids: [],
       x: p ? p.x : undefined, y: p ? p.y : undefined };
     fresh.set(n.id, n); byPath.set(n.path, n);
     if (parent) parent.kids.push(n);
@@ -1789,6 +2071,11 @@ function ingest(data) {
   };
   rootN = walk(data.tree, null, 0);
   nodes = fresh;
+  for (const n of nodes.values()) { n.links = []; n.xpar = []; }
+  for (const n of nodes.values()) for (const l of n.raw) {      // genitori aggiuntivi (ln)
+    const t = nodes.get(l.id);
+    if (t) { n.links.push({ t, edge: l.edge }); t.xpar.push(n); }
+  }
   const groups = new Map();
   for (const n of nodes.values()) {
     n.twins = [];
@@ -1872,7 +2159,12 @@ function buildNode(n) {
       mk("text", { x: bw / 2, y: 0.5 }, b).textContent = t;
     }
   }
-  g.addEventListener("click", () => select(g.dataset.id, { panel: true }));
+  g.addEventListener("click", (ev) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) { ev.preventDefault(); insertValue(g.dataset.id); return; }   // Alt spesso preso dal window manager
+    select(g.dataset.id, { panel: true });
+  });
+  g.addEventListener("mousedown", (ev) => { if (ev.button === 1) ev.preventDefault(); });   // niente autoscroll
+  g.addEventListener("auxclick", (ev) => { if (ev.button === 1) { ev.preventDefault(); insertValue(g.dataset.id); } });
   g.addEventListener("dblclick", (ev) => { ev.preventDefault(); toggle(g.dataset.id); });
   g.addEventListener("mouseenter", (ev) => { hover(g.dataset.id); showTip(g.dataset.id, ev); });
   g.addEventListener("mousemove", moveTip);
@@ -1900,6 +2192,7 @@ function showTip(id, ev) {
     h += `<dl>` + n.fields.map((f) => `<dt>${esc(f.l)}</dt><dd><span${f.x ? ' class="i"' : ""}>${esc(f.v)}</span></dd>`).join("") + `</dl>`;
   } else h += `<div class="mut">nessun campo compilato</div>`;
   if (n.kids.length) h += `<div class="ft">${n.kids.length} figli diretti · ${n.desc} in totale</div>`;
+  if (n.xpar.length) h += `<div class="ft">↪ collegato anche sotto ${n.xpar.length} ${n.xpar.length > 1 ? "nodi" : "nodo"}</div>`;
   tip.innerHTML = h;
   tip.hidden = false;
   moveTip(ev);
@@ -1929,11 +2222,13 @@ function render(animate = true) {
       if (p && p.x !== undefined) { n.x = p.x + p.w * 0.5; n.y = p.y; } else { n.x = n.tx; n.y = n.ty; }
     }
   }
-  L.x.replaceChildren();
-  xPairs = [];
-  for (const grp of twinGroups) {
-    const v = grp.filter((n) => visSet.has(n)).sort((a, b) => a.ty - b.ty);
-    for (let i = 1; i < v.length; i++) xPairs.push({ a: v[i - 1], b: v[i], el: mk("path", { class: "xlink" }, L.x) });
+  L.p.replaceChildren();
+  pPairs = [];
+  for (const a of vis) for (const { t: b, edge } of a.links) {
+    if (!visSet.has(b)) continue;
+    const pp = { a, b, el: mk("path", { class: "plink" }, L.p) };
+    if (edge) { pp.lbl = mk("text", { class: "plbl" }, L.p); pp.lbl.textContent = "↪ " + edge; }
+    pPairs.push(pp);
   }
   classes();
   tween(animate);
@@ -1962,10 +2257,15 @@ function paint() {
       if (e.lbl) { e.lbl.setAttribute("x", (x2 - 8).toFixed(1)); e.lbl.setAttribute("y", (y2 - 6).toFixed(1)); }
     }
   }
-  for (const { a, b, el } of xPairs) {
-    const x1 = a.x + a.w, x2 = b.x + b.w;
-    const bx = Math.max(x1, x2) + 36 + Math.min(150, Math.abs(b.y - a.y) * 0.2);
-    el.setAttribute("d", `M${x1.toFixed(1)},${a.y.toFixed(1)}C${bx.toFixed(1)},${a.y.toFixed(1)} ${bx.toFixed(1)},${b.y.toFixed(1)} ${x2.toFixed(1)},${b.y.toFixed(1)}`);
+  for (const { a, b, el, lbl } of pPairs) {           // genitore aggiuntivo → figlio collegato
+    const x1 = a.x + a.w, y1 = a.y, x2 = b.x, y2 = b.y;
+    const d = x2 > x1 + 40 ? Math.max(40, (x2 - x1) / 2) : 90;
+    const c1 = x1 + d, c2 = x2 - d;
+    el.setAttribute("d", `M${x1.toFixed(1)},${y1.toFixed(1)}C${c1.toFixed(1)},${y1.toFixed(1)} ${c2.toFixed(1)},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`);
+    if (lbl) {                                       // punto a metà della curva
+      lbl.setAttribute("x", ((x1 + 3 * c1 + 3 * c2 + x2) / 8).toFixed(1));
+      lbl.setAttribute("y", ((y1 + y2) / 2 - 5).toFixed(1));
+    }
   }
 }
 function classes() {
@@ -1986,8 +2286,11 @@ function classes() {
     if (e.link) { e.link.classList.toggle("hl", path.has(n.id)); e.link.classList.toggle("dim", out); }
     if (e.lbl) e.lbl.classList.toggle("dim", out);
   }
-  for (const p of xPairs) {
-    p.el.classList.toggle("hl", !!focus && p.a.type === focus.type && p.a.name === focus.name);
+  for (const p of pPairs) {
+    const out = !!hl && !(hl.has(p.a.id) && hl.has(p.b.id));
+    p.el.classList.toggle("hl", !!focus && (p.a === focus || p.b === focus));
+    p.el.classList.toggle("dim", out);
+    if (p.lbl) p.lbl.classList.toggle("dim", out);
   }
 }
 function flash(ids) {
@@ -2013,7 +2316,7 @@ function select(id, opts = {}) {
   const n = nodes.get(id);
   if (!n) return;
   selected = id;
-  if (opts.setCwd !== false) { cwd = n.path; updatePrompt(); }
+  if (opts.setCwd !== false) setCwd(n.path);
   if (expandTo(n)) { saveCollapsed(); render(); }
   if (opts.center) centerOn(n);
   classes();
@@ -2102,7 +2405,7 @@ const flip = (id, cls, key) => {
   if (store.get(key, false)) { b.classList.remove("on"); svg.classList.add(cls); }
 };
 flip("#b-lbl", "nolabels", "netgraph:nolabels");
-flip("#b-x", "noxlinks", "netgraph:noxlinks");
+flip("#b-ln", "nolinks", "netgraph:nolinks");
 const themes = ["auto", "light", "dark"];
 function setTheme(t) {
   if (t === "auto") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
@@ -2187,12 +2490,14 @@ function renderPanel() {
     <div style="min-width:0"><div class="nd-name">${esc(n.name)}</div><div class="nd-type">${esc(ty ? ty.label : "Radice dell'infrastruttura")}</div></div></div>
     <div class="nd-path">${esc(n.path)}</div>`;
   if (n.info) h += `<div class="nd-info" style="--c:var(--t-${tk(n.type)})">${esc(n.info)}</div>`;
-  const acts = [["＋ figlio", "mk ", "", n.path]];
-  if (n.type !== "root") acts.push(["✎ modifica", `edit ${qp} `]);
-  acts.push(["Aa rinomina", `rename ${qp} `]);
-  if (n.type !== "root") acts.push(["⇄ sposta", `mv ${qp} `], ["⇆ tipo", `chtype ${qp} `], ["✕ elimina", `rm ${n.kids.length ? "-r " : ""}${qp}`, "danger"]);
-  h += `<div class="acts">` + acts.map(([t, cmd, cls, cd]) =>
-    `<button class="act ${cls || ""}" data-ins="${esc(cmd)}"${cd ? ` data-cd="${esc(cd)}"` : ""}>${t}</button>`).join("") + `</div>`;
+  const acts = [["＋ figlio", "ng mk ", "", n.path]];
+  if (n.type !== "root") acts.push(["✎ modifica", `ng edit ${qp} `]);
+  acts.push(["Aa rinomina", `ng rename ${qp} `]);
+  if (n.type !== "root") acts.push(["⇄ sposta", `ng mv ${qp} `], ["↪ collega", `ng ln ${qp} `], ["⇆ tipo", `ng chtype ${qp} `]);
+  acts.push(["⌨ inserisci", nodeValue(n), "", "", "Scrive nel terminale il valore del nodo (anche Ctrl+clic, Alt+clic o clic centrale sul nodo)"]);
+  if (n.type !== "root") acts.push(["✕ elimina", `ng rm ${n.kids.length ? "-r " : ""}${qp}`, "danger"]);
+  h += `<div class="acts">` + acts.map(([t, cmd, cls, cd, tt]) =>
+    `<button class="act ${cls || ""}" data-ins="${esc(cmd)}"${cd ? ` data-cd="${esc(cd)}"` : ""} title="${esc(tt || cmd.trim())}">${t}</button>`).join("") + `</div>`;
 
   if (ty) {
     h += `<section><h3>Campi</h3>`;
@@ -2202,26 +2507,37 @@ function renderPanel() {
     const missing = ty.fields.filter((f) => !n.fields.some((x) => x.k === f.k));
     if (missing.length) {
       h += `<p class="keys"><span class="mut">aggiungi:</span> ` + missing.map((f) =>
-        `<code class="${f.req ? "req" : ""}" title="${f.choices.length ? esc(f.choices.join(" | ")) : ""}" data-ins="${esc(`edit ${qp} ${f.k}=`)}">${esc(f.k)}</code>`).join(" ") + `</p>`;
+        `<code class="${f.req ? "req" : ""}" title="${f.choices.length ? esc(f.choices.join(" | ")) : ""}" data-ins="${esc(`ng edit ${qp} ${f.k}=`)}">${esc(f.k)}</code>`).join(" ") + `</p>`;
     }
     h += `</section>`;
   }
-  if (n.kids.length) {
-    h += `<section><h3>Figli <span class="mut">${n.kids.length} diretti · ${n.desc} in totale</span></h3><div class="kids">` +
-      n.kids.slice(0, 80).map((k) => `<button class="kid" data-sel="${esc(k.id)}" style="--c:var(--t-${tk(k.type)})"><span>${esc(icon(k))}</span>${esc(k.name)}${k.edge ? ` <i>${esc(k.edge)}</i>` : ""}</button>`).join("") +
-      (n.kids.length > 80 ? `<span class="mut">… altri ${n.kids.length - 80}</span>` : "") + `</div></section>`;
+  if (n.xpar.length) {
+    const par = (p, main) => `<div class="par"><button class="twinp${main ? " main" : ""}" data-sel="${esc(p.id)}">${main ? "▲" : "↪"} ${esc(p.path)}</button>` +
+      (main ? "" : `<button class="ux" title="Togli il collegamento" data-ins="${esc("ng unlink " + shq((p.path === "/" ? "" : p.path) + "/" + n.name))}">✕</button>`) + `</div>`;
+    h += `<section><h3>Genitori <span class="mut">${n.xpar.length + 1}</span></h3>` + par(n.parent, true) + n.xpar.map((p) => par(p, false)).join("") + `</section>`;
+  }
+  const kidsAll = [...n.kids.map((k) => ({ k, e: k.edge, l: false })), ...n.links.map((x) => ({ k: x.t, e: x.edge, l: true }))];
+  if (kidsAll.length) {
+    h += `<section><h3>Figli <span class="mut">${n.kids.length} diretti${n.links.length ? ` · ${n.links.length} collegati` : ""} · ${n.desc} in totale</span></h3><div class="kids">` +
+      kidsAll.slice(0, 80).map(({ k, e, l }) => `<button class="kid${l ? " lnk" : ""}" data-sel="${esc(k.id)}" style="--c:var(--t-${tk(k.type)})"${l ? ` title="collegato · ${esc(k.path)}"` : ""}><span>${l ? "↪" : esc(icon(k))}</span>${esc(k.name)}${e ? ` <i>${esc(e)}</i>` : ""}</button>`).join("") +
+      (kidsAll.length > 80 ? `<span class="mut">… altri ${kidsAll.length - 80}</span>` : "") + `</div></section>`;
   }
   if (n.twins.length) {
     h += `<section><h3>Presente anche in</h3>` + n.twins.map((t) => `<button class="twinp" data-sel="${esc(t.id)}">↔ ${esc(t.path)}</button>`).join("") + `</section>`;
   }
   if (n.type === "root") {
     h += `<section><h3>Come si usa</h3><div class="help">
-      Clic su un nodo: lo seleziona e diventa la directory corrente del terminale.<br>
+      Clic su un nodo: lo seleziona e diventa la directory corrente di <code>ng</code>.<br>
+      Ctrl+clic (⌘+clic), Alt+clic o clic centrale: scrive nel terminale il valore del nodo (IP, FQDN, porta, percorso).<br>
       Doppio clic o <code>+</code>/<code>−</code>: comprime/espande il ramo.<br>
       Trascina per spostarti, rotella per lo zoom, <code>F</code> adatta, <code>/</code> cerca.<br><br>
-      Nel terminale i campi si passano come <code>campo=valore</code>:<br>
-      <code>mk Roma sede citta=Roma provincia=RM</code><br><code>mk web01 server servizio=nginx porta=443</code><br>
-      <code>mk 10.0.10.14/24 ip assegnazione=statico</code><br><code>edit web01 versione=1.27</code></div></section>`;
+      Il terminale è la tua shell; i comandi del grafo hanno il prefisso <code>ng</code>
+      (<code>ng</code> da solo apre la shell del grafo, Ctrl-D torna indietro). I campi si passano come <code>campo=valore</code>:<br>
+      <code>ng mk Roma sede citta=Roma provincia=RM</code><br><code>ng mk web01 server servizio=nginx porta=443</code><br>
+      <code>ng mk 10.0.10.14/24 ip assegnazione=statico</code><br><code>ng edit web01 versione=1.27</code><br><br>
+      Valori per altri comandi: <code>ssh $(ng get web01 ip)</code>, <code>nmap -p $(ng get web01 nmap) …</code><br><br>
+      Un nodo può avere più genitori: <code>ng ln &lt;nodo&gt; &lt;genitore&gt;</code> lo collega anche
+      lì (tratteggio ↪), <code>ng unlink</code> toglie il collegamento.</div></section>`;
   } else {
     h += `<section><h3>Metadati</h3><dl><dt>id</dt><dd><code>${esc(n.id)}</code></dd><dt>creato</dt><dd>${esc((n.created || "").replace("T", " "))}</dd></dl></section>`;
   }
@@ -2231,8 +2547,8 @@ $("#p-node").addEventListener("click", (e) => {
   const t = e.target.closest("[data-ins],[data-sel]");
   if (!t) return;
   if (t.dataset.sel) { select(t.dataset.sel, { center: true }); return; }
-  if (t.dataset.cd) { cwd = t.dataset.cd; updatePrompt(); classes(); }
-  insertCmd(t.dataset.ins, t.dataset.ins === "mk " ? "<nome> <tipo> campo=valore …" : "");
+  if (t.dataset.cd) { setCwd(t.dataset.cd); classes(); }
+  insertCmd(t.dataset.ins);
 });
 
 function renderDash() {
@@ -2281,163 +2597,44 @@ $("#legend").addEventListener("click", (e) => {
   if (b) setMark(G.types[b.dataset.type].plural, byType(b.dataset.type));
 });
 
-/* ---------------- terminale ---------------- */
-const term = $("#term"), tout = $("#tout"), tin = $("#tin");
-let hist = store.get("netgraph:hist", []), hi = hist.length, draft = "";
-const promptText = () => `${rootN ? rootN.name : "netgraph"}:${cwd}$`;
-function updatePrompt() {
-  $("#tprompt").textContent = promptText();
-  $("#tmini").textContent = "";
+/* ---------------- terminale unico: shell di sistema + comando ng ---------------- */
+const term = $("#term");
+function setCwd(path) {                     // cwd di 'ng' nel terminale della pagina (sessione "pty")
+  if (path === cwd) return;
+  cwd = path;
+  api("/api/cwd", { path }).catch(() => {});
 }
-function tprint(html, cls) {
-  const d = document.createElement("div");
-  d.className = "tl " + (cls || "");
-  d.innerHTML = html;
-  tout.appendChild(d);
-  while (tout.childElementCount > 2000) tout.firstChild.remove();
-  tout.scrollTop = tout.scrollHeight;
-}
-function ansi(s) {
-  let out = "", st = {};
-  const re = /\x1b\[([0-9;]*)m/g;
-  let last = 0, m;
-  const flush = (txt) => {
-    if (!txt) return;
-    const cl = [];
-    if (st.b) cl.push("b"); if (st.d) cl.push("d"); if (st.i) cl.push("i"); if (st.v) cl.push("v");
-    if (st.fg) cl.push("c" + st.fg);
-    out += cl.length ? `<span class="${cl.join(" ")}">${esc(txt)}</span>` : esc(txt);
-  };
-  while ((m = re.exec(s))) {
-    flush(s.slice(last, m.index));
-    last = re.lastIndex;
-    for (const p of (m[1] || "0").split(";")) {
-      const k = +p;
-      if (k === 0) st = {}; else if (k === 1) st.b = 1; else if (k === 2) st.d = 1;
-      else if (k === 3) st.i = 1; else if (k === 7) st.v = 1; else if (k >= 30 && k <= 37) st.fg = k;
-    }
-  }
-  flush(s.slice(last));
-  return out;
-}
-function termCols() {
-  const cw = tw("MMMMMMMMMM", `12.5px ${MONO}`) / 10 || 7.5;
-  return clamp(Math.floor((tout.clientWidth - 28) / cw), 40, 300);
-}
-function insertCmd(text, placeholder) {
+function insertCmd(text) {                  // scrive al cursore della shell, senza Invio
   if (term.classList.contains("min")) toggleTerm();
-  tin.value = text;
-  tin.placeholder = placeholder || "help per i comandi";
-  tin.focus();
-  tin.setSelectionRange(text.length, text.length);
+  if (!XT.term) return;
+  if (!XTX || XT.dead) { xconnect(); setTimeout(() => insertCmd(text), 400); return; }
+  xsend({ t: "i", d: text });
+  XT.term.focus();
 }
-/* Stesse regole di split_chain() in Python: tenerle allineate. */
-function splitChain(line) {
-  const out = []; let cur = "", op = "", q = null;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (q) {
-      cur += ch;
-      if (ch === q) q = null;
-      else if (ch === "\\" && q === '"' && i + 1 < line.length) cur += line[++i];
-    } else if (ch === "'" || ch === '"') { q = ch; cur += ch; }
-    else if (ch === "\\" && i + 1 < line.length) { cur += ch + line[++i]; }
-    else if (ch === ";" || line.startsWith("&&", i) || line.startsWith("||", i)) {
-      out.push({ op, cmd: cur });
-      op = ch === ";" ? ";" : line.slice(i, i + 2);
-      cur = ""; i += op.length - 1;
-    } else cur += ch;
-  }
-  out.push({ op, cmd: cur });
-  return out;
-}
-async function exec(raw) {
-  const line = raw.trim();
-  tprint(`<span class="pr">${esc(promptText())}</span> ${esc(raw)}`, "echo");
-  tin.placeholder = "help per i comandi";
-  if (!line) return;
-  if (hist[hist.length - 1] !== line) { hist.push(line); hist = hist.slice(-300); store.set("netgraph:hist", hist); }
-  hi = hist.length; draft = "";
-  if (line === "clear" || line === "cls") { tout.replaceChildren(); return; }
-  // conferma per ogni rm della catena (anche quelli che && / || potrebbero poi saltare)
-  const segs = splitChain(line);
-  for (const s of segs) {
-    const toks = s.cmd.trim().split(/\s+/);
-    if (toks[0] !== "rm" || toks.some((t) => t === "-f" || t === "-rf")) continue;
-    const target = toks.slice(1).filter((t) => !t.startsWith("-")).join(" ");
-    if (target && !confirm(`Eliminare ${target}${toks.includes("-r") ? " e tutto il suo contenuto" : ""}?`)) {
-      tprint("annullato: nessun comando eseguito", "warn"); return;
+function nodeValue(n) {                     // ciò che serve di solito in un comando
+  if (["ip", "dominio", "social"].includes(n.type)) return n.name;
+  if (n.type === "porta") return n.name.split(":")[1];
+  if (["host", "server", "rete"].includes(n.type)) {
+    const out = [], seen = new Set(), st = [n];
+    while (st.length) {
+      const x = st.pop();
+      if (seen.has(x)) continue;
+      seen.add(x);
+      if (x.type === "ip") out.push(x.name);
+      st.push(...[...x.kids, ...x.links.map((l) => l.t)].reverse());
     }
-    s.cmd = s.cmd.replace(/\s*$/, " -f");
+    if (out.length) return [...new Set(out)].join(" ");
   }
-  const send = segs.map((s, i) => (i ? ` ${s.op} ` : "") + s.cmd).join("");
-  term.classList.add("busy");
-  const prev = cwd;
-  try {
-    const r = await api("/api/cmd", { line: send, cwd, cols: termCols() });
-    let o = r.out || "";
-    const k = o.lastIndexOf("\x1bc");               // clear dentro una catena
-    if (k >= 0) { tout.replaceChildren(); o = o.slice(k + 2); }
-    o = o.replace(/\n+$/, "");
-    if (o) tprint(ansi(o));
-    cwd = r.cwd;
-    updatePrompt();
-    if (String(r.version) !== String(version)) await refresh();
-    if (cwd !== prev) { const n = byPath.get(cwd); if (n) select(n.id, { center: true, setCwd: false }); }
-    else classes();
-  } catch (e) {
-    tprint("server non raggiungibile: netgraph è ancora in esecuzione?", "err");
-  } finally { term.classList.remove("busy"); }
+  return shq(n.path);
 }
-function commonPrefix(a) {
-  let p = a[0] || "";
-  for (const s of a) while (!s.startsWith(p)) p = p.slice(0, -1);
-  return p;
-}
-async function complete() {
-  const pos = tin.selectionStart, before = tin.value.slice(0, pos), after = tin.value.slice(pos);
-  const text = before.match(/(\S*)$/)[1];
-  let r;
-  try { r = await api("/api/complete", { line: before, cwd }); } catch (e) { return; }
-  const items = r.items;
-  if (!items.length) return;
-  let ins = "";
-  if (items.length === 1) ins = items[0].t.slice(text.length) + (items[0].d ? "/" : " ");
-  else {
-    ins = commonPrefix(items.map((i) => i.t)).slice(text.length);
-    if (!ins) {
-      tprint(`<span class="pr">${esc(promptText())}</span> ${esc(tin.value)}`, "echo");
-      tprint(items.map((i) => `<span class="${i.d ? "c34 b" : ""}">${esc(i.t.split("/").pop())}${i.d ? "/" : ""}</span>`).join("   "), "dim");
-    }
-  }
-  if (ins) { tin.value = before + ins + after; const p = pos + ins.length; tin.setSelectionRange(p, p); }
-}
-tin.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { e.preventDefault(); const v = tin.value; tin.value = ""; exec(v); }
-  else if (e.key === "Tab") { e.preventDefault(); complete(); }
-  else if (e.key === "ArrowUp") {
-    e.preventDefault();
-    if (hi === hist.length) draft = tin.value;
-    if (hi > 0) { hi--; tin.value = hist[hi]; }
-  } else if (e.key === "ArrowDown") {
-    e.preventDefault();
-    if (hi < hist.length) { hi++; tin.value = hi === hist.length ? draft : hist[hi]; }
-  } else if (e.key === "l" && e.ctrlKey) { e.preventDefault(); tout.replaceChildren(); }
-  else if (e.key === "c" && e.ctrlKey && tin.selectionStart === tin.selectionEnd) {
-    e.preventDefault();
-    tprint(`<span class="pr">${esc(promptText())}</span> ${esc(tin.value)}^C`, "echo");
-    tin.value = "";
-  }
-});
-tout.addEventListener("mouseup", () => { if (!String(getSelection())) tin.focus(); });
+function insertValue(id) { const n = nodes.get(id); if (n) insertCmd(nodeValue(n)); }
 function toggleTerm() {
   const min = term.classList.toggle("min");
   $("#tmin").textContent = min ? "▴" : "▾";
   store.set("netgraph:termmin", min);
-  if (!min) tin.focus();
+  if (!min) { setTimeout(xfit, 0); if (XT.term) XT.term.focus(); }
 }
 $("#tmin").onclick = toggleTerm;
-$("#tclear").onclick = () => { tout.replaceChildren(); tin.focus(); };
 
 /* ---------------- terminale di sistema: PTY via HTTP + xterm.js ---------------- */
 const XT = { term: null, fit: null, dead: false, replay: false };
@@ -2525,7 +2722,7 @@ async function xconnectHttp(gen) {
 async function sInit() {
   let info;
   try { info = await api("/api/pty/info"); } catch (e) { setTimeout(sInit, 2000); return; }
-  if (!info.enabled) { xmsg("terminale di sistema disattivato (avviato con --no-terminal o sistema senza PTY)"); return; }
+  if (!info.enabled) { xmsg("terminale disattivato (avviato con --no-terminal o sistema senza PTY).\nI comandi del grafo funzionano da qualsiasi terminale locale: netgraph.py --ng <comando>"); return; }
   xmsg("caricamento di xterm.js…");
   try {
     await loadAsset("link", "/vendor/xterm.css");
@@ -2563,24 +2760,8 @@ async function sInit() {
   new ResizeObserver(() => xfit()).observe(xbox);
   $("#sreconnect").onclick = () => { xconnect(); XT.term.focus(); };
   xconnect();
+  if (!term.classList.contains("min")) XT.term.focus();
 }
-/* divisore verticale tra i due terminali */
-const vgrip = $("#vgrip"), panes = document.querySelector(".tpanes");
-const split0 = store.get("netgraph:tsplit", null);
-if (split0) panes.style.setProperty("--tsplit", split0 + "fr");
-vgrip.addEventListener("pointerdown", (e) => {
-  vgrip.setPointerCapture(e.pointerId);
-  const mv = (ev) => {
-    const r = panes.getBoundingClientRect();
-    const f = clamp((ev.clientX - r.left) / r.width, 0.15, 0.85);
-    const v = +(f / (1 - f)).toFixed(3);
-    panes.style.setProperty("--tsplit", v + "fr");
-    store.set("netgraph:tsplit", v);
-  };
-  const up = () => { vgrip.removeEventListener("pointermove", mv); vgrip.removeEventListener("pointerup", up); };
-  vgrip.addEventListener("pointermove", mv);
-  vgrip.addEventListener("pointerup", up);
-});
 if (store.get("netgraph:termmin", false)) { term.classList.add("min"); $("#tmin").textContent = "▴"; }
 const th = store.get("netgraph:th", null);
 if (th) document.body.style.setProperty("--th", th + "px");
@@ -2620,6 +2801,7 @@ async function doRefresh() {
   const first = !G;
   G = data; version = data.version;
   if (first) {
+    cwd = data.cwd || "/"; cseq = data.cseq;
     const saved = store.get(ckey(), null);
     collapsed = new Set(saved || []);
     renderLegend();
@@ -2637,7 +2819,6 @@ async function doRefresh() {
   $("#title").textContent = rootN.name;
   $("#meta").textContent = `${data.file} · ${data.stats.total} nodi`;
   document.title = `${rootN.name} · netgraph`;
-  updatePrompt();
   render(!first);
   if (first) fitView(false);
   flash(fresh);
@@ -2657,24 +2838,26 @@ function refresh() {
 async function watch() {
   for (;;) {
     try {
-      const r = await api("/api/wait?v=" + encodeURIComponent(version));
+      const r = await api("/api/wait?v=" + encodeURIComponent(version) + "&c=" + encodeURIComponent(cseq));
       setLive(true);
+      cseq = r.cseq;
       if (String(r.version) !== String(version)) await refresh();
+      if (r.cwd !== cwd) {                  // 'ng cd' nel terminale: il grafo segue
+        cwd = r.cwd;
+        const n = byPath.get(cwd);
+        if (n) select(n.id, { center: true, setCwd: false }); else classes();
+      }
     } catch (e) { setLive(false); await sleep(2000); }
   }
 }
 window.addEventListener("resize", () => { if (!vis.length) return; clearTimeout(window._rz); window._rz = setTimeout(() => centerOn(nodes.get(selected) || rootN), 200); });
 
 (async function boot() {
-  updatePrompt();
-  tprint("netgraph — 'help' per i comandi. I campi si passano come campo=valore.", "intro");
-  tprint("Clic su un nodo = cd lì · doppio clic = comprimi/espandi · Tab completa · ↑↓ cronologia · Ctrl+L pulisce · ` mostra/nasconde", "intro");
   for (;;) {
     try { await refresh(); setLive(true); break; } catch (e) { setLive(false); await sleep(1500); }
   }
   watch();
   sInit();
-  if (!term.classList.contains("min")) tin.focus();
 })();
 })();
 </script>
@@ -2748,9 +2931,13 @@ class PtySession:
         self.clients: set[PollConn] = set()
         self.cwd = os.getcwd()
         self.shell = os.environ.get("SHELL") or shutil.which("bash") or "/bin/sh"
+        self.ng_env: dict[str, str] = {}        # URL e token del server, impostati da main()
 
     def _spawn(self) -> None:                   # con self.lock acquisito
-        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
+        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", **self.ng_env)
+        argv = [self.shell]
+        with contextlib.suppress(OSError):      # senza rc la shell parte comunque, solo senza 'ng'
+            argv, env = shell_with_ng(self.shell, env)
         pid, fd = pty.fork()                    # type: ignore[union-attr]
         if pid == 0:                            # figlio: solo exec
             try:
@@ -2758,7 +2945,7 @@ class PtySession:
             except OSError:
                 pass
             try:
-                os.execvpe(self.shell, [self.shell], env)
+                os.execvpe(argv[0], argv, env)
             finally:
                 os._exit(127)
         self.pid, self.fd, self.backlog = pid, fd, bytearray()
@@ -2836,6 +3023,67 @@ class PtySession:
 
 
 PTY: PtySession | None = None
+
+# funzione 'ng' e completamento: caricati dopo gli rc dell'utente, senza modificarli
+NG_BASH = r'''[ -f ~/.bashrc ] && . ~/.bashrc
+ng() { "$NETGRAPH_PYTHON" "$NETGRAPH_PY" --ng "$@"; }
+_ng_complete() {
+  local IFS=$'\n'
+  COMPREPLY=($("$NETGRAPH_PYTHON" "$NETGRAPH_PY" --ng-complete "${COMP_LINE:0:COMP_POINT}" \
+               "${COMP_WORDS[COMP_CWORD]}" 2>/dev/null))
+  [[ ${#COMPREPLY[@]} -eq 1 && ${COMPREPLY[0]} == */ ]] && compopt -o nospace
+}
+complete -F _ng_complete ng
+'''
+NG_ZSHENV = r'''_ng_zd=$ZDOTDIR
+ZDOTDIR=${NG_ORIG_ZDOTDIR:-$HOME}
+[ -f "$ZDOTDIR/.zshenv" ] && . "$ZDOTDIR/.zshenv"
+NG_ORIG_ZDOTDIR=$ZDOTDIR
+ZDOTDIR=$_ng_zd
+'''
+NG_ZSHRC = r'''ZDOTDIR=$NG_ORIG_ZDOTDIR
+[ -f "$ZDOTDIR/.zshrc" ] && . "$ZDOTDIR/.zshrc"
+[[ -n $NG_ZDOTDIR_UNSET && $ZDOTDIR == $NG_ORIG_ZDOTDIR ]] && unset ZDOTDIR
+unset NG_ORIG_ZDOTDIR NG_ZDOTDIR_UNSET _ng_zd
+ng() { "$NETGRAPH_PYTHON" "$NETGRAPH_PY" --ng "$@"; }
+_ng() {
+  local -a c; local x
+  c=("${(@f)$("$NETGRAPH_PYTHON" "$NETGRAPH_PY" --ng-complete "${BUFFER[1,CURSOR]}" "$PREFIX" 2>/dev/null)}")
+  for x in $c; do
+    [[ -z $x ]] && continue
+    if [[ $x == */ ]]; then compadd -Q -S '' -- "$x"; else compadd -Q -- "$x"; fi
+  done
+}
+(( $+functions[compdef] )) && compdef _ng ng
+'''
+
+
+def shell_with_ng(shell: str, env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """argv ed env per avviare la shell dell'utente con 'ng' già definito (bash, zsh).
+    Altre shell: solo le variabili NETGRAPH_*, 'ng' va definito a mano."""
+    d = os.path.join(InstanceLock.private_dir(), "shell")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+
+    def put(name: str, text: str) -> str:
+        f = os.path.join(d, name)
+        tmp = f + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as w:
+            w.write(text)
+        os.replace(tmp, f)
+        return f
+
+    kind = os.path.basename(shell)
+    if kind == "bash":
+        return [shell, "--rcfile", put("bashrc", NG_BASH)], env
+    if kind == "zsh":
+        put(".zshenv", NG_ZSHENV)
+        put(".zshrc", NG_ZSHRC)
+        orig = env.get("ZDOTDIR")
+        env = dict(env, ZDOTDIR=d, NG_ORIG_ZDOTDIR=orig or env.get("HOME", ""))
+        if orig is None:
+            env["NG_ZDOTDIR_UNSET"] = "1"
+        return [shell], env
+    return [shell], env
 
 
 class PollConn:
@@ -2926,21 +3174,27 @@ class WebServer:
         with HUB.hold(timeout=10):
             return {"version": HUB.version, "file": os.path.basename(self.path),
                     "tree": node_json(self.root), "stats": stats_json(self.root),
-                    "types": types_json()}
+                    "types": types_json(), "cwd": HUB.get_cwd("pty"), "cseq": HUB.cseq}
 
     def run(self, body: dict) -> dict:
+        """Esegue una riga per un terminale. 'session' identifica il terminale (la sua cwd
+        nel grafo resta sul server tra un comando e l'altro); 'cwd' esplicita la sostituisce."""
         line = str(body.get("line", ""))[:4000]
+        session = str(body.get("session", ""))[:100]
         try:
             cols = int(body.get("cols", 120))
         except (TypeError, ValueError):
             cols = 120
-        buf = io.StringIO()
-        _tls.color, _tls.cols = True, max(40, min(cols, 300))
+        start = str(body["cwd"]) if "cwd" in body else HUB.get_cwd(session)
+        buf, ebuf = io.StringIO(), io.StringIO()
+        _tls.color, _tls.cols = bool(body.get("color", True)), max(40, min(cols, 300))
         try:
-            sh = Shell(self.root, self.path, stdout=buf,
-                       start_path=str(body.get("cwd", "/")))
+            sh = Shell(self.root, self.path, stdout=buf, stderr=ebuf, start_path=start)
             sh.onecmd(line)
-            return {"out": buf.getvalue(), "cwd": sh.cwd.path, "version": HUB.version}
+            if session:
+                HUB.set_cwd(session, sh.cwd.path)
+            return {"out": buf.getvalue(), "err": ebuf.getvalue(), "ok": sh.ok,
+                    "cwd": sh.cwd.path, "version": HUB.version}
         finally:
             _tls.color = _tls.cols = None
 
@@ -2953,7 +3207,8 @@ class WebServer:
             with HUB.hold(timeout=3):
                 sh = Shell(self.root, self.path, stdout=io.StringIO())
                 try:
-                    sh.cwd = sh.resolve(str(body.get("cwd", "/")))
+                    sh.cwd = sh.resolve(str(body["cwd"]) if "cwd" in body
+                                        else HUB.get_cwd(str(body.get("session", ""))))
                 except ShellError:
                     pass
                 if not line[:beg].strip():
@@ -3065,8 +3320,9 @@ class WebServer:
                     if u.path == "/api/graph":
                         self._send(200, srv.graph())
                     elif u.path == "/api/wait":
-                        seen = parse_qs(u.query).get("v", [""])[0]
-                        self._send(200, {"version": HUB.wait(seen, 25)})
+                        q = parse_qs(u.query)
+                        v, cs = HUB.wait(q.get("v", [""])[0], q.get("c", [""])[0], 25)
+                        self._send(200, {"version": v, "cseq": cs, "cwd": HUB.get_cwd("pty")})
                     elif u.path == "/api/pty/info":
                         self._send(200, {"enabled": PTY is not None})
                     elif u.path == "/api/pty/read":
@@ -3105,6 +3361,9 @@ class WebServer:
                     self._send(200, srv.run(body))
                 elif path == "/api/complete":
                     self._send(200, srv.complete(body))
+                elif path == "/api/cwd":                  # clic su un nodo: cwd del terminale
+                    HUB.set_cwd("pty", str(body.get("path", "/"))[:2000])
+                    self._send(200, {"ok": True})
                 elif path.startswith("/api/pty/") and PTY is None:
                     self._send(403, {"error": "terminale di sistema disattivato"})
                 elif path == "/api/pty/open":
@@ -3151,11 +3410,11 @@ class InstanceLock:
 
     def __init__(self, path: str) -> None:
         h = hashlib.sha1(path.encode()).hexdigest()[:16]
-        self.file = os.path.join(self._private_dir(), f"netgraph-{h}.lock")
+        self.file = os.path.join(self.private_dir(), f"netgraph-{h}.lock")
         self.fh = None
 
     @staticmethod
-    def _private_dir() -> str:
+    def private_dir() -> str:
         """Cartella leggibile solo dall'utente: il lock contiene l'URL con il token.
         $XDG_RUNTIME_DIR se è nostra e privata, altrimenti ~/.cache/netgraph/run (0700);
         mai /tmp, dove un altro utente potrebbe creare il file in anticipo."""
@@ -3210,6 +3469,168 @@ class InstanceLock:
             self.fh = None
 
 
+# --------------------------------------------------------------------------- #
+# Client 'ng': comandi del grafo da qualsiasi terminale, verso il netgraph in esecuzione
+# --------------------------------------------------------------------------- #
+class NgClient:
+    """Trova il server (variabili NETGRAPH_* nel terminale della pagina, altrimenti i file
+    di lock privati dell'utente) e gli manda i comandi. Ogni terminale ha la sua cwd nel
+    grafo, tenuta dal server: 'ng cd' vale per i comandi successivi."""
+
+    def __init__(self) -> None:
+        url, token = os.environ.get("NETGRAPH_URL"), os.environ.get("NETGRAPH_TOKEN")
+        if not (url and token):
+            url, token = self._discover()
+        self.url, self.token = url.rstrip("/"), token
+        # terminale: quello della pagina, altrimenti la sessione (vale anche nei $(…))
+        self.session = os.environ.get("NETGRAPH_SESSION") or (
+            f"sid:{os.getsid(0)}" if hasattr(os, "getsid") else f"pid:{os.getppid()}")
+        # 127.0.0.1 diretto anche con http_proxy impostato
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @staticmethod
+    def _discover() -> tuple[str, str]:
+        d = InstanceLock.private_dir()
+        want = os.environ.get("NETGRAPH_FILE")
+        found: list[dict] = []
+        for name in sorted(os.listdir(d)):
+            if not (name.startswith("netgraph-") and name.endswith(".lock")):
+                continue
+            try:
+                with open(os.path.join(d, name), encoding="utf-8") as fh:
+                    if fcntl is not None:
+                        try:                     # se si riesce a bloccarlo, nessuno lo tiene
+                            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            continue
+                        except OSError:
+                            pass
+                    info = json.loads(fh.read() or "{}")
+            except (OSError, ValueError):
+                continue
+            if info.get("url") and (not want or info.get("file") == os.path.abspath(want)):
+                found.append(info)
+        if not found:
+            sys.exit("ng: nessuna vista web di netgraph in esecuzione"
+                     + (f" per {want}" if want else "")
+                     + " (avviala con: netgraph.py --file grafo.xml)")
+        if len(found) > 1:
+            sys.exit("ng: più netgraph in esecuzione, scegli con NETGRAPH_FILE=…:\n  "
+                     + "\n  ".join(str(i.get("file", "?")) for i in found))
+        u = urlparse(found[0]["url"])
+        return f"{u.scheme}://{u.netloc}", parse_qs(u.query)["k"][0]
+
+    def api(self, path: str, body: dict) -> dict:
+        req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
+                                     headers={"X-Netgraph-Token": self.token,
+                                              "Content-Type": "application/json"})
+        try:
+            with self.opener.open(req, timeout=30) as r:
+                return json.loads(r.read())
+        except OSError as e:
+            sys.exit(f"ng: netgraph non raggiungibile su {self.url} ({e})")
+
+    def run(self, line: str) -> bool:
+        if not self._confirm(line):
+            print("annullato: nessun comando eseguito", file=sys.stderr)
+            return False
+        r = self.api("/api/cmd", {"line": line, "session": self.session,
+                                  "cols": shutil.get_terminal_size((120, 40)).columns,
+                                  "color": USE_COLOR})
+        if r.get("out"):
+            sys.stdout.write(r["out"])
+            sys.stdout.flush()
+        if r.get("err"):
+            sys.stderr.write(r["err"])
+        self.cwd = r.get("cwd", "/")
+        return bool(r.get("ok"))
+
+    @staticmethod
+    def _confirm(line: str) -> bool:
+        """Come la pagina prima: conferma per 'rm -r' (non per -rf), solo da tastiera."""
+        if not sys.stdin.isatty():
+            return True
+        for _, part in split_chain(line):
+            toks = part.split()
+            if toks[:1] == ["rm"] and "-r" in toks and "-f" not in toks:
+                target = " ".join(t for t in toks[1:] if not t.startswith("-"))
+                if input(f"Eliminare {target} e tutto il suo contenuto? [s/N] ").strip().lower() \
+                        not in ("s", "si", "sì", "y", "yes"):
+                    return False
+        return True
+
+    def complete(self, line: str) -> list[dict]:
+        return self.api("/api/complete", {"line": line, "session": self.session}).get("items", [])
+
+    def repl(self) -> None:
+        """'ng' senza argomenti: shell del grafo nello stesso terminale."""
+        self.run("")                             # cwd attuale
+        if readline:
+            readline.set_completer_delims(" \t\n;&|")
+            readline.parse_and_bind("tab: complete")
+            with contextlib.suppress(OSError):
+                readline.read_history_file(HISTORY_FILE)
+
+            def comp(text: str, state: int) -> str | None:
+                if state == 0:
+                    buf = readline.get_line_buffer()[:readline.get_endidx()]
+                    with contextlib.suppress(SystemExit):
+                        comp.items = [i["t"] + ("/" if i["d"] else "")  # type: ignore[attr-defined]
+                                      for i in self.complete(buf)]
+                items = getattr(comp, "items", [])
+                return items[state] if state < len(items) else None
+            readline.set_completer(comp)
+        print(c("grafo — 'help' per i comandi · exit o Ctrl-D torna alla shell", "2"))
+        try:
+            while True:
+                p = f"ng:{self.cwd}"
+                prompt = f"\001\x1b[1;34m\002{p}\001\x1b[0m\002> " if USE_COLOR and readline \
+                    else f"{p}> "
+                try:
+                    line = input(prompt)
+                except KeyboardInterrupt:
+                    print()
+                    continue
+                except EOFError:
+                    print()
+                    break
+                if line.strip() in ("exit", "quit"):
+                    break
+                if line.strip():
+                    self.run(line)
+        finally:
+            if readline:
+                with contextlib.suppress(OSError):
+                    readline.set_history_length(2000)
+                    readline.write_history_file(HISTORY_FILE)
+
+
+def ng_main(argv: list[str]) -> None:
+    """netgraph.py --ng [comando …] — in bash/zsh nel terminale della pagina è 'ng'."""
+    cl = NgClient()
+    if not argv:
+        cl.repl()
+        return
+    # ng ls /Rack → 'ls /Rack'; ng 'ls; pwd' → riga intera (catena di comandi)
+    line = argv[0] if len(argv) == 1 else shlex.join(argv)
+    sys.exit(0 if cl.run(line) else 1)
+
+
+def ng_complete(argv: list[str]) -> None:
+    """Completamento per bash/zsh: argv = [riga fino al cursore, parola corrente della shell].
+    Stampa i candidati già tagliati sulla parola corrente (bash spezza anche su ':' e '=')."""
+    line = argv[0] if argv else ""
+    cur = argv[1] if len(argv) > 1 else ""
+    if not re.match(r"\s*\S+\s", line):        # ancora sulla parola 'ng'
+        return
+    rest = re.sub(r"^\s*\S+\s+", "", line, count=1)
+    with contextlib.suppress(SystemExit):
+        items = NgClient().complete(rest)
+        full = re.search(r"(\S*)$", rest).group(1)  # type: ignore[union-attr]
+        cut = len(full) - len(cur) if full.endswith(cur) else 0
+        for i in items:
+            print(i["t"][cut:] + ("/" if i["d"] else ""))
+
+
 def serve(srv: "WebServer") -> None:
     """Serve fino a Ctrl-C/SIGTERM; prima di uscire attende un eventuale salvataggio in corso."""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -3228,6 +3649,11 @@ def serve(srv: "WebServer") -> None:
 
 def main(argv: list[str] | None = None) -> None:
     global USE_COLOR, PTY
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--ng"]:
+        return ng_main(argv[1:])
+    if argv[:1] == ["--ng-complete"]:
+        return ng_complete(argv[1:])
     ap = argparse.ArgumentParser(
         description="Inventario dell'infrastruttura come grafo gerarchico (XML). "
                     "Senza opzioni avvia la vista web; con --shell la riga di comando.")
@@ -3272,7 +3698,7 @@ def main(argv: list[str] | None = None) -> None:
                  "chiudilo prima di aprirlo di nuovo")
     try:
         if args.shell:
-            lock.update(mode="shell")
+            lock.update(mode="shell", file=path)
             with contextlib.suppress(KeyboardInterrupt):
                 CliShell(root, path).cmdloop()
             return
@@ -3283,7 +3709,12 @@ def main(argv: list[str] | None = None) -> None:
             srv = WebServer(root, path, args.port, "0.0.0.0" if args.docker else "127.0.0.1")
         except OSError as e:
             sys.exit(f"impossibile avviare il server: {e}")
-        lock.update(mode="web", url=srv.url)
+        lock.update(mode="web", url=srv.url, file=path)
+        if PTY:
+            PTY.ng_env = {"NETGRAPH_URL": f"http://127.0.0.1:{srv.port}",
+                          "NETGRAPH_TOKEN": srv.token, "NETGRAPH_SESSION": "pty",
+                          "NETGRAPH_PY": os.path.abspath(__file__),
+                          "NETGRAPH_PYTHON": sys.executable}
         if args.docker:
             import socket
             ips: list[str] = []
