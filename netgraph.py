@@ -305,17 +305,14 @@ TYPES: dict[str, NodeType] = {t.key: t for t in (
     NodeType("dipendente", "Dipendente", "Dipendenti", "●", "33", (
         Field("nome", "Nome", True, **_P),
         Field("cognome", "Cognome", True, **_P),
-        Field("matricola", "Matricola", **_P),
         Field("codice_fiscale", "Codice fiscale", validate=v_cf, **_P),
-        Field("sesso", "Sesso", choices=("m", "f", "x"), **_P),
         Field("data_nascita", "Data di nascita", validate=v_date, **_P),
         Field("luogo_nascita", "Luogo di nascita", **_P),
-        Field("indirizzo", "Indirizzo di residenza", **_P),
         Field("email", "Email", validate=v_email, **_P),
         Field("telefono", "Telefono", **_P),
         Field("reparto", "Reparto", **_P),
         Field("ruolo", "Ruolo/mansione", **_P),
-        Field("data_assunzione", "Data di assunzione", validate=v_date, **_P),
+        Field("commenti", "Commenti", **_P),
     ), name_hint="username (es. m.rossi)"),
     NodeType("host", "Host (PC, notebook, VM, device)", "Host", "■", "34", (
         Field("os", "Sistema operativo"),
@@ -350,11 +347,25 @@ TYPES: dict[str, NodeType] = {t.key: t for t in (
         Field("assegnazione", "Assegnazione", choices=("statico", "dhcp", "riservato")),
         Field("vlan", "VLAN", validate=v_int(1, 4094, "vlan")),
         Field("mac", "MAC address", validate=v_mac),
+        Field("organizzazione", "Organizzazione proprietaria"),
     ), name_hint="indirizzo (es. 10.0.10.14 o 10.0.10.14/24)"),
     NodeType("dominio", "Dominio / FQDN", "Domini", "◎", "31", (
         Field("registrar", "Registrar / DNS provider"),
-        Field("scadenza", "Scadenza", validate=v_date),
+        Field("login", "Pagine di login / aree riservate", choices=("si", "no")),
+        Field("login_url", "URL della pagina di login", validate=v_url),
+        Field("download", "File scaricabili", choices=("si", "no")),
+        Field("download_note", "File scaricabili (URL, tipo, contenuto)"),
+        Field("note", "Note"),
     ), name_hint="fqdn (es. corp.metis.it)"),
+    NodeType("posta", "Dominio di posta elettronica", "Domini posta", "✉", "36", (
+        Field("provider", "Provider di posta"),
+        Field("mx", "Record MX (priorità host; separati da ;)"),
+        Field("spf", "SPF (record)"),
+        Field("dkim", "DKIM (selettori / chiavi)"),
+        Field("dmarc", "DMARC policy", choices=("none", "quarantine", "reject")),
+        Field("txt", "Altri record TXT"),
+        Field("note", "Note"),
+    ), name_hint="fqdn (es. metis.it)", summary=("provider", "dmarc")),
     NodeType("porta", "Porta in ascolto (sotto un IP)", "Porte", "⊙", "33", (
         Field("servizio", "Servizio / protocollo applicativo"),
         Field("applicazione", "Applicazione (es. nginx, OpenSSH)"),
@@ -389,7 +400,8 @@ EDGES = {
     ("server", "ip"): "ascolta", ("server", "software"): "esegue",
     ("server", "dominio"): "vhost", ("server", "*"): "collegato",
     ("rete", "rete"): "uplink", ("rete", "ip"): "mgmt", ("rete", "*"): "link",
-    ("dominio", "dominio"): "sub", ("dominio", "ip"): "A", ("dominio", "*"): "A",
+    ("dominio", "dominio"): "sub", ("dominio", "ip"): "A", ("dominio", "posta"): "mail",
+    ("dominio", "*"): "A",
     ("ip", "dominio"): "PTR", ("ip", "*"): "usato da",
     ("software", "*"): "dipende",
     ("ip", "porta"): "apre", ("host", "porta"): "apre", ("server", "porta"): "apre",
@@ -650,7 +662,8 @@ def short_info(n: Node) -> str:
     a = n.attrs
     if n.type == "ip":
         parts = [f"/{a['prefisso']}" if a.get("prefisso") else "",
-                 a.get("assegnazione", ""), f"vlan {a['vlan']}" if a.get("vlan") else ""]
+                 a.get("assegnazione", ""), f"vlan {a['vlan']}" if a.get("vlan") else "",
+                 a.get("organizzazione", "")]
         return " ".join(p for p in parts if p)
     if n.type == "server":
         s = a.get("servizio", "")
@@ -786,16 +799,6 @@ def analyze(root: Node) -> dict:
         if n.type == "software":
             sw[n.name].append(n.attrs.get("versione", "?"))
 
-    today = dt.date.today()
-    expiring = []
-    for n in nodes:
-        if n.type == "dominio" and n.attrs.get("scadenza"):
-            try:
-                if (dt.date.fromisoformat(n.attrs["scadenza"]) - today).days <= 30:
-                    expiring.append(n)
-            except ValueError:
-                pass
-
     return {
         "nodes": nodes,
         "by_type": by_type,
@@ -810,7 +813,8 @@ def analyze(root: Node) -> dict:
         "emp_no_asset": [n for n in nodes if n.type == "dipendente"
                          and not n.children and not n.links],
         "sw_multi": [k for k, v in sw.items() if len(set(v)) > 1],
-        "expiring": expiring,
+        "mail_weak": [n for n in nodes if n.type == "posta"
+                      and n.attrs.get("dmarc") not in ("quarantine", "reject")],
         "ports": Counter(n.attrs.get("servizio") or "?" for n in nodes if n.type == "porta"),
         "ports_ext": Counter(n.attrs.get("servizio") or "?" for n in nodes
                              if n.type == "porta" and n.attrs.get("esposizione") == "internet"),
@@ -853,13 +857,13 @@ def panels(st: dict) -> list[tuple[str, list[str]]]:
 
     controlli = [
         chk("IP in conflitto", len(st["conflicts"]), True),
-        chk("Domini in scadenza ≤30gg", len(st["expiring"]), True),
         chk("Host/server senza IP", len(st["host_no_ip"])),
         chk("Host non assegnati", len(st["host_unassigned"])),
         chk("Dipendenti senza asset", len(st["emp_no_asset"])),
         chk("Software multi-versione", len(st["sw_multi"])),
         chk("Sensibili su internet", len(st["port_exposed"]), True),
         chk("Protocolli in chiaro", len(st["port_clear"])),
+        chk("Posta senza DMARC attivo", len(st["mail_weak"])),
         chk("Social senza MFA", len(st["social_nomfa"]), True),
         chk("Social senza responsabile", len(st["social_noowner"])),
     ]
@@ -936,7 +940,7 @@ def normalize_name(type_key: str, name: str, kv: dict[str, str]) -> str:
         name = v_ip(addr)
         if pfx:
             kv.setdefault("prefisso", pfx)
-    elif type_key == "dominio":
+    elif type_key in ("dominio", "posta"):
         name = v_fqdn(name)
     elif type_key == "porta":
         name = v_portname(name)
@@ -1157,7 +1161,7 @@ class Shell(cmd.Cmd):
     # --- comandi: creazione / modifica --------------------------------------
     def do_mk(self, line: str) -> None:
         """mk <nome> <tipo> [campo=valore ...] — crea un figlio del nodo selezionato.
-        Tipi: sede gruppo dipendente host server software rete ip dominio porta social
+        Tipi: sede gruppo dipendente host server software rete ip dominio posta porta social
         (scorciatoie: router, switch, ap). 'types' elenca i campi di ogni tipo.
         Es.: mk Milano sede indirizzo="Via Roma 1" cap=20121 citta=Milano provincia=MI
              mk m.rossi dipendente nome=Mario cognome=Rossi
@@ -1226,7 +1230,7 @@ class Shell(cmd.Cmd):
         """edit [percorso] campo=valore ... — modifica i campi di un nodo ('campo=' lo svuota).
         Senza percorso agisce sul nodo selezionato. 'types' elenca i campi di ogni tipo.
         Es.: edit web01 versione=1.27
-             edit /Domini/metis.it scadenza=2027-03-15 registrar=Aruba
+             edit /Domini/metis.it login=si registrar=Aruba
              edit . descrizione="Sede principale" """
         pos, kv = split_args(shlex.split(line))
         node = self.resolve(pos[0] if pos else None)
@@ -1475,7 +1479,7 @@ class Shell(cmd.Cmd):
         Senza campi: il nome.
         Es.: ssh $(ng get web01 ip | head -1)
              nmap -p $(ng get web01 nmap) $(ng get web01 ip)
-             ng get /Domini/metis.it scadenza registrar"""
+             ng get /Domini/metis.it registrar login_url"""
         pos = shlex.split(line)
         if not pos:
             raise ShellError("uso: get <nodo> [campo …]")
@@ -1686,7 +1690,6 @@ def stats_json(root: Node) -> dict:
     checks = [
         ("IP in conflitto", True, len(st["conflicts"]),
          [n.id for n in st["nodes"] if n.type == "ip" and n.name in st["conflicts"]]),
-        ("Domini in scadenza ≤30gg", True, len(st["expiring"]), ids(st["expiring"])),
         ("Host/server senza IP", False, len(st["host_no_ip"]), ids(st["host_no_ip"])),
         ("Host non assegnati", False, len(st["host_unassigned"]), ids(st["host_unassigned"])),
         ("Dipendenti senza asset", False, len(st["emp_no_asset"]), ids(st["emp_no_asset"])),
@@ -1696,6 +1699,7 @@ def stats_json(root: Node) -> dict:
         ("Protocolli in chiaro", False, len(st["port_clear"]), ids(st["port_clear"])),
         ("Social senza MFA", True, len(st["social_nomfa"]), ids(st["social_nomfa"])),
         ("Social senza responsabile", False, len(st["social_noowner"]), ids(st["social_noowner"])),
+        ("Posta senza DMARC attivo", False, len(st["mail_weak"]), ids(st["mail_weak"])),
     ]
     return {
         "total": len(st["nodes"]),
@@ -1738,7 +1742,7 @@ PAGE = r"""<!doctype html>
   --card:#ffffff; --card-b:#d2d9e8; --acc:#4f6bed; --link:#b3bdd4; --xlink:#9333ea; --twin:#e6ff00;
   --warn:#e11d48; --ok:#16a34a; --amber:#d97706; --dot:#d6dceb; --shadow:0 1px 2px rgba(20,30,60,.08);
   --t-root:#17203a; --t-gruppo:#64748b; --t-sede:#0369a1; --t-porta:#ca8a04; --t-social:#c026d3; --t-dipendente:#d97706; --t-host:#2563eb; --t-server:#9333ea;
-  --t-software:#16a34a; --t-rete:#db2777; --t-ip:#0d9488; --t-dominio:#e11d48;
+  --t-software:#16a34a; --t-rete:#db2777; --t-ip:#0d9488; --t-dominio:#e11d48; --t-posta:#65a30d;
   --th:260px; color-scheme:light;
 }
 @media (prefers-color-scheme: dark){
@@ -1747,7 +1751,7 @@ PAGE = r"""<!doctype html>
     --card:#121a32; --card-b:#25304f; --acc:#7c96ff; --link:#313e68; --xlink:#c084fc;
     --warn:#fb7185; --ok:#4ade80; --amber:#fbbf24; --dot:#18213b; --shadow:0 1px 3px rgba(0,0,0,.4);
     --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-sede:#38bdf8; --t-porta:#facc15; --t-social:#e879f9; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
-    --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; color-scheme:dark;
+    --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; --t-posta:#a3e635; color-scheme:dark;
   }
 }
 :root[data-theme="dark"]{
@@ -1755,7 +1759,7 @@ PAGE = r"""<!doctype html>
   --card:#121a32; --card-b:#25304f; --acc:#7c96ff; --link:#313e68; --xlink:#c084fc;
   --warn:#fb7185; --ok:#4ade80; --amber:#fbbf24; --dot:#18213b; --shadow:0 1px 3px rgba(0,0,0,.4);
   --t-root:#e3e8fa; --t-gruppo:#94a3b8; --t-sede:#38bdf8; --t-porta:#facc15; --t-social:#e879f9; --t-dipendente:#fbbf24; --t-host:#60a5fa; --t-server:#c084fc;
-  --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; color-scheme:dark;
+  --t-software:#4ade80; --t-rete:#f472b6; --t-ip:#2dd4bf; --t-dominio:#fb7185; --t-posta:#a3e635; color-scheme:dark;
 }
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
@@ -1800,6 +1804,7 @@ header{grid-area:hdr;display:flex;align-items:center;gap:16px;padding:8px 14px;b
 .node:hover .card{stroke:var(--c)}
 .node.sel .card{stroke:var(--c);stroke-width:2.2}
 .node.twin .card{stroke:var(--twin);stroke-width:3;filter:drop-shadow(0 0 4px var(--twin)) drop-shadow(0 0 9px var(--twin))}
+.node.twin.sel .card,.node.twin:hover .card{stroke:var(--c)}
 .node.hit .card{stroke:var(--amber);stroke-width:2.2}
 .node.warn .card{stroke:var(--warn);stroke-width:1.8;stroke-dasharray:5 3}
 .node .cwdm{fill:var(--acc);font-size:13px;font-weight:700;dominant-baseline:central;display:none}
@@ -2018,7 +2023,7 @@ async function api(path, body) {
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 }
-const KNOWN = new Set(["root","gruppo","sede","dipendente","host","server","software","rete","ip","dominio","porta","social"]);
+const KNOWN = new Set(["root","gruppo","sede","dipendente","host","server","software","rete","ip","dominio","posta","porta","social"]);
 const tk = (t) => (KNOWN.has(t) ? t : "gruppo");
 const shq = (s) => (/^[\w.\/:@%+=,-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'");
 
@@ -2274,7 +2279,6 @@ function classes() {
   const focus = (hovered && nodes.get(hovered)) || nodes.get(selected);
   const path = new Set();
   for (let p = focus; p; p = p.parent) path.add(p.id);
-  const twinSet = new Set(focus ? focus.twins.map((t) => t.id) : []);
   for (const n of vis) {
     const e = els.get(n.id), cl = e.g.classList, out = !!hl && !hl.has(n.id);
     cl.toggle("sel", n.id === selected);
@@ -2282,7 +2286,7 @@ function classes() {
     cl.toggle("dim", out);
     cl.toggle("hit", !!hl && hl.has(n.id));
     cl.toggle("warn", warnIds.has(n.id));
-    cl.toggle("twin", twinSet.has(n.id));
+    cl.toggle("twin", n.twins.length > 0);      // glow permanente su ogni nodo presente più volte
     if (e.link) { e.link.classList.toggle("hl", path.has(n.id)); e.link.classList.toggle("dim", out); }
     if (e.lbl) e.lbl.classList.toggle("dim", out);
   }
